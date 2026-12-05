@@ -116,3 +116,6 @@ browser/Firefox_Open_In_IINA/*
 deps/executable/youtube-dl
 deps/plugins
 
+# Local scratch files
+error.txt
+.tmp_*
