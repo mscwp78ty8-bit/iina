@@ -17,10 +17,18 @@ fileprivate let MenuItemTagDelete = 604
 
 fileprivate let ui = UIHelper.shared
 
+/// Gaps around the thumbnail. The leading and trailing values are chosen so that the distance from
+/// the thumbnail to the list's leading edge matches the distance to the file name on its trailing
+/// side.
+fileprivate let ThumbnailLeadingPadding: CGFloat = 3
+fileprivate let ThumbnailTrailingPadding: CGFloat = 5
+
 fileprivate extension LayoutValue {
-  static let toolbarPaddingVertical = LayoutValue(10, 6)
+  static let toolbarPaddingVertical = LayoutValue(5, 3)
   static let toolbarPaddingHorizontal = LayoutValue(12, 10)
-  static let tableRowHeight = LayoutValue(30, 26)
+  static let tableRowHeight = LayoutValue(80, 69)
+  static let thumbnailWidth = LayoutValue(135, 116)
+  static let thumbnailHeight = LayoutValue(76, 65)
 }
 
 
@@ -90,8 +98,8 @@ class SidebarPlaylistPane: NSView, SidebarPane {
     scrollView.drawsBackground = false
 
     self.tableView = NSTableView()
-    tableView.style = .fullWidth
-    tableView.intercellSpacing = .init(width: 4, height: 2)
+    tableView.style = .plain
+    tableView.intercellSpacing = .init(width: 0, height: 2)
     tableView.allowsColumnResizing = false
     tableView.allowsEmptySelection = true
     tableView.allowsMultipleSelection = true
@@ -112,10 +120,21 @@ class SidebarPlaylistPane: NSView, SidebarPane {
       self?.tableView.reloadData()
     }
 
-    let isChosenColumn = NSTableColumn(identifier: .isChosen)
-    isChosenColumn.width = 16
-    tableView.addTableColumn(isChosenColumn)
+    let thumbnailColumn = NSTableColumn(identifier: .thumbnail)
+    func thumbnailColumnWidth(_ thumbnailWidth: CGFloat) -> CGFloat {
+      thumbnailWidth + ThumbnailLeadingPadding + ThumbnailTrailingPadding
+    }
+    thumbnailColumn.width = thumbnailColumnWidth(LayoutValue.thumbnailWidth.get())
+    LayoutValue.thumbnailWidth.use { [weak self, weak thumbnailColumn] val in
+      thumbnailColumn?.width = thumbnailColumnWidth(val)
+      self?.tableView.reloadData()
+    }
+    tableView.addTableColumn(thumbnailColumn)
+
     tableView.addTableColumn(NSTableColumn(identifier: .trackName))
+    // Let the file name column take all the remaining width, so its text ends close to the
+    // list's trailing edge.
+    tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
 
     scrollView.documentView = tableView
 
@@ -149,6 +168,7 @@ class SidebarPlaylistPane: NSView, SidebarPane {
 
     player.observe(.iinaFileLoaded) { [unowned self] _ in
       updateTable()
+      scrollPlayingEntryToCenterIfNeeded()
     }
 
     player.observe(.iinaPlaylistChanged) { [unowned self] _ in
@@ -174,6 +194,38 @@ class SidebarPlaylistPane: NSView, SidebarPane {
     guard player.info.state.active else { return }
     player.getPlaylist()
     tableView.reloadData()
+  }
+
+  /// Scrolls the playing entry to the middle of the visible list.
+  ///
+  /// This only happens when playback was moved by a navigation command such as the keyboard
+  /// shortcuts for the previous and next entry. Switching entries by clicking the list leaves the
+  /// list where the user put it.
+  private func scrollPlayingEntryToCenterIfNeeded() {
+    guard player.shouldScrollPlaylistToPlayingEntry else { return }
+    player.shouldScrollPlaylistToPlayingEntry = false
+
+    // Wait until the table has laid out the rows produced by the reload above.
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let row = self.player.info.$playlist.withLock { playlist in
+        playlist.firstIndex(where: { $0.isPlaying })
+      }
+      guard let row else { return }
+      self.scrollToCenter(row: row)
+    }
+  }
+
+  private func scrollToCenter(row: Int) {
+    let clipView = scrollView.contentView
+    let clipHeight = clipView.bounds.height
+    guard clipHeight > 0, tableView.numberOfRows > 0, row < tableView.numberOfRows else { return }
+
+    let rowRect = tableView.rect(ofRow: row)
+    let maximumY = max(0, tableView.bounds.height - clipHeight)
+    let targetY = min(max(rowRect.midY - clipHeight / 2, 0), maximumY)
+    clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+    scrollView.reflectScrolledClipView(clipView)
   }
 
   func updateLoopBtnStatus() {
@@ -358,11 +410,17 @@ extension SidebarPlaylistPane: NSTableViewDelegate, NSTableViewDataSource {
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
     let identifier = NSUserInterfaceItemIdentifier("PlaylistRowView")
-    if let rowView = tableView.makeView(withIdentifier: identifier, owner: self) as? PlaylistRowView {
-      return rowView
+    let isPlaying = player.info.$playlist.withLock { playlist in
+      row < playlist.count && playlist[row].isPlaying
     }
-    let rowView = PlaylistRowView()
-    rowView.identifier = identifier
+    let rowView: PlaylistRowView
+    if let recycled = tableView.makeView(withIdentifier: identifier, owner: self) as? PlaylistRowView {
+      rowView = recycled
+    } else {
+      rowView = PlaylistRowView()
+      rowView.identifier = identifier
+    }
+    rowView.isPlayingItem = isPlaying
     return rowView
   }
 
@@ -375,16 +433,14 @@ extension SidebarPlaylistPane: NSTableViewDelegate, NSTableViewDataSource {
     }
     guard let item else { return nil }
 
-    if identifier == .isChosen {
-      let view = tableView.makeView(withIdentifier: identifier, owner: self) as? PlaylistIsChosenCellView ?? {
-        let cell = PlaylistIsChosenCellView()
+    if identifier == .thumbnail {
+      let view = tableView.makeView(withIdentifier: identifier, owner: self) as? PlaylistThumbnailCellView ?? {
+        let cell = PlaylistThumbnailCellView()
         cell.identifier = identifier
         return cell
       }()
 
-      let pointer = userInterfaceLayoutDirection == .rightToLeft ?
-      Constants.String.blackLeftPointingTriangle :  Constants.String.blackRightPointingTriangle
-      view.label.stringValue = item.isPlaying ? pointer : ""
+      view.update(pane: self, player: player, item: item, row: row)
       return view
     } else if identifier == .trackName {
       let view = tableView.makeView(withIdentifier: identifier, owner: self) as? PlaylistTrackCellView ?? {
@@ -766,10 +822,11 @@ class PlaylistIsChosenCellView: NSTableCellView {
 
   override init(frame frameRect: NSRect) {
     self.label = NSTextField(labelWithString: "")
+    label.font = .systemFont(ofSize: 10)
     label.translatesAutoresizingMaskIntoConstraints = false
     super.init(frame: frameRect)
     addSubview(label)
-    label.padding(.horizontal(2)).center(.y)
+    label.padding(.horizontal(0)).center(.y)
   }
   
   required init?(coder: NSCoder) {
@@ -778,62 +835,277 @@ class PlaylistIsChosenCellView: NSTableCellView {
 }
 
 
-class PlaylistTrackCellView: NSTableCellView {
-  private var stackView: NSStackView!
-  private var prefixBtn: PlaylistPrefixButton!
-  private var trackNameLabel: NSTextField!
-  private var infoLabel: NSTextField!
-  private var durationLabel: NSTextField!
+class PlaylistThumbnailCellView: NSTableCellView {
+  private static let placeholderImage: NSImage? = {
+    let config = NSImage.SymbolConfiguration(pointSize: 22, weight: .regular)
+    return NSImage.sf("film", withConfiguration: config)
+  }()
+
+  private let thumbnailView: NSImageView
+  private let playIndicatorLabel: NSTextField
+  private let durationContainer: NSView
+  private let durationLabel: NSTextField
+  private var thumbnailKey: String?
+  /// Identifies the entry this cell is currently showing, so that results of asynchronous lookups
+  /// started for a previous entry are discarded once the cell has been reused.
+  private var currentFilename: String?
 
   override init(frame frameRect: NSRect) {
+    self.thumbnailView = NSImageView()
+    thumbnailView.imageScaling = .scaleProportionallyUpOrDown
+    thumbnailView.wantsLayer = true
+    thumbnailView.layer?.cornerRadius = 5
+    thumbnailView.layer?.masksToBounds = true
+    thumbnailView.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+    thumbnailView.contentTintColor = .tertiaryLabelColor
+    thumbnailView.translatesAutoresizingMaskIntoConstraints = false
+
+    // The play indicator is drawn on top of the thumbnail, centered on it.
+    self.playIndicatorLabel = NSTextField(labelWithString: "")
+    playIndicatorLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+    playIndicatorLabel.textColor = .white
+    playIndicatorLabel.alignment = .center
+    playIndicatorLabel.wantsLayer = true
+    playIndicatorLabel.layer?.shadowColor = NSColor.black.cgColor
+    playIndicatorLabel.layer?.shadowOpacity = 0.8
+    playIndicatorLabel.layer?.shadowRadius = 2
+    playIndicatorLabel.layer?.shadowOffset = .zero
+    playIndicatorLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    // The duration is shown near the bottom edge of the thumbnail, over the image itself.
+    self.durationContainer = NSView()
+    durationContainer.wantsLayer = true
+    durationContainer.layer?.backgroundColor = NSColor.clear.cgColor
+    durationContainer.layer?.cornerRadius = 3
+    durationContainer.translatesAutoresizingMaskIntoConstraints = false
+    durationContainer.isHidden = true
+
+    self.durationLabel = NSTextField(labelWithString: "")
+    durationLabel.font = .monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+    durationLabel.textColor = .white
+    // Without a background of its own the text needs a shadow to stay legible over bright images.
+    durationLabel.wantsLayer = true
+    durationLabel.layer?.shadowColor = NSColor.black.cgColor
+    durationLabel.layer?.shadowOpacity = 0.8
+    durationLabel.layer?.shadowRadius = 2
+    durationLabel.layer?.shadowOffset = .zero
+    durationLabel.translatesAutoresizingMaskIntoConstraints = false
+
     super.init(frame: frameRect)
 
-    self.prefixBtn = PlaylistPrefixButton()
-    self.trackNameLabel = ui.label("")
-    trackNameLabel.lineBreakMode = .byTruncatingMiddle
-    trackNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    self.infoLabel = ui.label("", font: .boldSystemFont(ofSize: 11), isSecondary: true)
-    self.durationLabel = ui.label("", isSmall: true, isSecondary: true, canCompress: false)
-    self.stackView = ui.hStack(
-      spacing: 4,
-      prefixBtn,
-      trackNameLabel,
-      ui.flexibleSpace(),
-      infoLabel,
-      durationLabel,
-    )
-    stackView.setCustomSpacing(0, after: prefixBtn)
+    addSubview(thumbnailView)
+    addSubview(playIndicatorLabel)
+    addSubview(durationContainer)
+    durationContainer.addSubview(durationLabel)
 
-    addSubview(stackView)
-    stackView.padding(.horizontal(2), .vertical)
+    thumbnailView.size(width: .thumbnailWidth, height: .thumbnailHeight)
+      .padding(.leading(ThumbnailLeadingPadding), .trailing(ThumbnailTrailingPadding))
+      .center(.y)
+
+    playIndicatorLabel.center(.x, with: thumbnailView).center(.y, with: thumbnailView)
+
+    durationContainer.center(.x, with: thumbnailView)
+      .padding(.bottom(1), from: thumbnailView)
+    durationLabel.padding(.horizontal(3), .vertical(1))
   }
 
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
   }
 
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    thumbnailKey = nil
+    currentFilename = nil
+    thumbnailView.image = Self.placeholderImage
+    playIndicatorLabel.stringValue = ""
+    durationLabel.stringValue = ""
+    durationContainer.isHidden = true
+  }
+
+  func update(pane: SidebarPlaylistPane, player: PlayerCore, item: MPVPlaylistItem, row: Int) {
+    currentFilename = item.filename
+    let pointer = userInterfaceLayoutDirection == .rightToLeft
+      ? Constants.String.blackLeftPointingTriangle
+      : Constants.String.blackRightPointingTriangle
+    playIndicatorLabel.stringValue = item.isPlaying ? pointer : ""
+    durationLabel.stringValue = ""
+    durationContainer.isHidden = true
+
+    // Thumbnails can only be generated for local files.
+    if item.isNetworkResource {
+      thumbnailKey = nil
+      thumbnailView.image = Self.placeholderImage
+    } else {
+      let path = item.filename
+      thumbnailKey = path
+      if let cached = PlaylistThumbnailProvider.shared.memoryCachedThumbnail(forPath: path) {
+        thumbnailView.image = cached
+      } else {
+        thumbnailView.image = Self.placeholderImage
+        PlaylistThumbnailProvider.shared.generateThumbnail(forPath: path) { [weak self] image in
+          // The cell may have been reused for another item while the thumbnail was being generated.
+          guard let self, self.thumbnailKey == path else { return }
+          self.thumbnailView.image = image ?? Self.placeholderImage
+        }
+      }
+    }
+
+    // Duration
+    player.playlistQueue.async { [weak self] in
+      guard let self else { return }
+      if let cached = player.info.getCachedVideoDurationAndProgress(item.filename),
+         let duration = cached.duration,
+         duration > 0 {
+        // if FFmpeg got the duration successfully
+        DispatchQueue.main.async {
+          guard self.currentFilename == item.filename else { return }
+          self.durationLabel.stringValue = VideoTime(duration).stringRepresentation
+          self.durationContainer.isHidden = false
+        }
+        pane.refreshTotalLength()
+      } else if Preference.bool(for: .prefetchPlaylistVideoDuration) {
+        // get related data and schedule a reload
+        player.refreshCachedVideoInfo(forVideoPath: item.filename)
+        // Only schedule a reload if data was obtained and cached to avoid looping
+        if let cached = player.info.getCachedVideoDurationAndProgress(item.filename),
+           let duration = cached.duration, duration > 0 {
+          // if FFmpeg got the duration successfully
+          pane.refreshTotalLength()
+          DispatchQueue.main.async {
+            pane.tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integersIn: 0...1))
+          }
+        }
+      }
+    }
+  }
+}
+
+
+class PlaylistTrackCellView: NSTableCellView {
+  private static let titleFont = NSFont.systemFont(ofSize: 12)
+
+  /// Height of a single line of the file name. The row is divided into three equal bands, one for
+  /// each of the lines the file name can occupy, so the text fills the row and each line is
+  /// centered vertically inside its band.
+  private static var titleLineHeight: CGFloat {
+    LayoutValue.tableRowHeight.get() / 3
+  }
+
+  private var prefixBtn: PlaylistPrefixButton!
+  private var trackNameLabel: NSTextField!
+  private var infoLabel: NSTextField!
+  private var prefixWidthConstraint: NSLayoutConstraint!
+  private var prefixCenterConstraint: NSLayoutConstraint!
+  private var infoConstraints: [NSLayoutConstraint] = []
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+
+    self.prefixBtn = PlaylistPrefixButton()
+    prefixBtn.translatesAutoresizingMaskIntoConstraints = false
+
+    // A wrapping label needs a definite width to report the height of its wrapped text, so its
+    // leading and trailing edges are pinned to the row instead of placed in a stack view.
+    self.trackNameLabel = NSTextField(wrappingLabelWithString: "")
+    trackNameLabel.font = Self.titleFont
+    trackNameLabel.maximumNumberOfLines = 3
+    trackNameLabel.lineBreakMode = .byCharWrapping
+    trackNameLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    self.infoLabel = ui.label("", font: .boldSystemFont(ofSize: 10), isSecondary: true)
+
+    addSubview(prefixBtn)
+    addSubview(trackNameLabel)
+    addSubview(infoLabel)
+
+    prefixBtn.padding(.leading(2))
+    // The prefix button lines up with the first band of the file name rather than the middle of
+    // the row, because the text is aligned to the top of the row.
+    prefixCenterConstraint = prefixBtn.centerYAnchor.constraint(
+      equalTo: topAnchor, constant: Self.titleLineHeight / 2)
+    prefixCenterConstraint.isActive = true
+    prefixWidthConstraint = prefixBtn.widthAnchor.constraint(equalToConstant: 0)
+    prefixWidthConstraint.isActive = true
+
+    NSLayoutConstraint.activate([
+      trackNameLabel.leadingAnchor.constraint(equalTo: prefixBtn.trailingAnchor),
+      trackNameLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+      trackNameLabel.topAnchor.constraint(equalTo: topAnchor),
+      trackNameLabel.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor),
+    ])
+
+    infoConstraints = [
+      infoLabel.leadingAnchor.constraint(equalTo: trackNameLabel.leadingAnchor),
+      infoLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+      infoLabel.topAnchor.constraint(equalTo: trackNameLabel.bottomAnchor, constant: 1),
+    ]
+    infoLabel.isHidden = true
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layout() {
+    super.layout()
+    // The wrapped height depends on the width the row gives the label, so keep it in sync.
+    let width = trackNameLabel.frame.width
+    if width > 0, abs(trackNameLabel.preferredMaxLayoutWidth - width) > 0.5 {
+      trackNameLabel.preferredMaxLayoutWidth = width
+      trackNameLabel.invalidateIntrinsicContentSize()
+    }
+    // The row height changes with the compact UI setting, so keep the prefix button aligned with
+    // the first band of the file name.
+    let lineHeight = Self.titleLineHeight
+    if abs(prefixCenterConstraint.constant - lineHeight / 2) > 0.5 {
+      prefixCenterConstraint.constant = lineHeight / 2
+    }
+  }
+
   private func setPrefix(_ prefix: String?) {
     if let prefix {
-      stackView.setVisibilityPriority(.mustHold, for: prefixBtn)
+      prefixBtn.isHidden = false
       prefixBtn.text = prefix
+      prefixWidthConstraint.isActive = false
     } else {
-      stackView.setVisibilityPriority(.notVisible, for: prefixBtn)
+      prefixBtn.isHidden = true
+      prefixWidthConstraint.isActive = true
     }
   }
 
   private func setAdditionalInfo(_ string: String?) {
     if let string {
-      stackView.setVisibilityPriority(.mustHold, for: infoLabel)
+      infoLabel.isHidden = false
       infoLabel.stringValue = string
       infoLabel.toolTip = string
+      NSLayoutConstraint.activate(infoConstraints)
+      // The artist line shares the row height with the file name, so leave room for it.
+      trackNameLabel.maximumNumberOfLines = 2
     } else {
-      stackView.setVisibilityPriority(.notVisible, for: infoLabel)
+      infoLabel.isHidden = true
       infoLabel.stringValue = ""
+      NSLayoutConstraint.deactivate(infoConstraints)
+      trackNameLabel.maximumNumberOfLines = 3
     }
+    trackNameLabel.invalidateIntrinsicContentSize()
   }
 
   private func setTitle(_ title: String) {
-    trackNameLabel.stringValue = title
+    // The text keeps its original font size, but the line height is expanded so that each of the
+    // three possible lines fills a third of the row, and the baseline is raised by half of the
+    // extra space so that the glyphs are centered vertically within their band.
+    let lineHeight = Self.titleLineHeight
+    let naturalLineHeight = ceil(Self.titleFont.ascender - Self.titleFont.descender + Self.titleFont.leading)
+    let paragraphStyle = NSMutableParagraphStyle()
+    paragraphStyle.minimumLineHeight = lineHeight
+    paragraphStyle.maximumLineHeight = lineHeight
+    paragraphStyle.lineBreakMode = .byCharWrapping
+    trackNameLabel.attributedStringValue = NSAttributedString(string: title, attributes: [
+      .font: Self.titleFont,
+      .paragraphStyle: paragraphStyle,
+      .baselineOffset: (lineHeight - naturalLineHeight) / 2,
+    ])
     trackNameLabel.toolTip = title
   }
 
@@ -869,9 +1141,7 @@ class PlaylistTrackCellView: NSTableCellView {
       setPrefix(nil)
       setTitle(filename)
     }
-    // playback progress and duration
-    durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-    durationLabel.stringValue = ""
+    // metadata
     player.playlistQueue.async { [weak self] in
       guard let self else { return }
       if let (artist, title) = getCachedMetadata() {
@@ -880,58 +1150,33 @@ class PlaylistTrackCellView: NSTableCellView {
           self.setAdditionalInfo(artist)
         }
       }
-      if let cached = player.info.getCachedVideoDurationAndProgress(item.filename),
-         let duration = cached.duration {
-        // if it's cached
-        if duration > 0 {
-          // if FFmpeg got the duration successfully
-          DispatchQueue.main.async {
-            self.durationLabel.stringValue = VideoTime(duration).stringRepresentation
-            if let progress = cached.progress,
-               let rowView = self.superview as? PlaylistRowView {
-              rowView.percentage = progress / duration
-              rowView.needsDisplay = true
-            }
-          }
-          pane.refreshTotalLength()
-        }
-      } else {
-        // get related data and schedule a reload
-        if Preference.bool(for: .prefetchPlaylistVideoDuration) {
-          player.refreshCachedVideoInfo(forVideoPath: item.filename)
-          // Only schedule a reload if data was obtained and cached to avoid looping
-          if let cached = player.info.getCachedVideoDurationAndProgress(item.filename),
-             let duration = cached.duration, duration > 0 {
-            // if FFmpeg got the duration successfully
-            pane.refreshTotalLength()
-            DispatchQueue.main.async {
-              pane.tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integersIn: 0...1))
-            }
-          }
-        }
-      }
     }
   }
 }
 
 
 class PlaylistRowView: NSTableRowView {
-  var percentage: Double = 0
-  private static let barHeight: CGFloat = 3
+  /// Whether this row holds the entry that is currently playing. Such a row is tinted with the
+  /// accent color so that it stands out from the rest of the list.
+  var isPlayingItem = false {
+    didSet {
+      if oldValue != isPlayingItem {
+        needsDisplay = true
+      }
+    }
+  }
 
-  override func draw(_ dirtyRect: NSRect) {
-    super.draw(dirtyRect)
-    let width = bounds.width * CGFloat(percentage)
-    guard width > 0 else { return }
-    let rect = NSRect(x: 0, y: bounds.height - Self.barHeight, width: width, height: Self.barHeight)
-    let fillColor = NSColor.controlAccentColor.blended(withFraction: 0.2, of: .white) ?? .controlAccentColor
-    fillColor.setFill()
-    NSBezierPath(rect: rect).fill()
+  override func drawBackground(in dirtyRect: NSRect) {
+    super.drawBackground(in: dirtyRect)
+    guard isPlayingItem else { return }
+    let rect = bounds.insetBy(dx: 2, dy: 1)
+    NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+    NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
   }
 
   override func prepareForReuse() {
     super.prepareForReuse()
-    percentage = 0
+    isPlayingItem = false
     needsDisplay = true
   }
 }
@@ -968,5 +1213,150 @@ class PlaylistPrefixButton: NSButton {
 
   private func refresh() {
     self.title = isFolded ? "…" : text
+  }
+}
+
+
+/// Generates and caches the small video thumbnails shown in the playlist.
+///
+/// Thumbnails are kept in memory for quick access while the playlist is visible, and written to
+/// disk so that opening the playlist again does not require decoding the video a second time.
+class PlaylistThumbnailProvider {
+  static let shared = PlaylistThumbnailProvider()
+
+  private static let memoryCacheLimit = 200
+
+  private let memoryCache = NSCache<NSString, NSImage>()
+  /// Serial queue used for decoding, so that many videos appearing at once do not all decode
+  /// at the same time and compete for CPU.
+  private let queue = DispatchQueue(label: "com.colliderli.iina.playlistThumbnail", qos: .utility)
+  /// Completions waiting for a thumbnail to be generated, keyed by video path. Multiple rows can
+  /// refer to the same video, so more than one completion may be waiting for the same path.
+  private var pendingRequests: [String: [(NSImage?) -> Void]] = [:]
+  /// Videos for which no thumbnail could be generated. Remembering them avoids decoding the
+  /// same file again every time the playlist is reloaded.
+  private var failedPaths: Set<String> = []
+  private let lock = NSLock()
+
+  private init() {
+    memoryCache.countLimit = Self.memoryCacheLimit
+  }
+
+  private static var cacheDirectory: URL {
+    // The version in the name allows the cached images to be discarded when the way they are
+    // generated changes, instead of reusing images that no longer match.
+    Utility.thumbnailCacheURL.appendingPathComponent("playlist-v4", isDirectory: true)
+  }
+
+  /// Returns the thumbnail if it is already in memory, otherwise `nil`. Must be called on the
+  /// main thread.
+  func memoryCachedThumbnail(forPath path: String) -> NSImage? {
+    memoryCache.object(forKey: path as NSString)
+  }
+
+  /// Loads the thumbnail for the given video, generating it if necessary. The completion block
+  /// is always invoked on the main thread, with `nil` if the thumbnail could not be created.
+  func generateThumbnail(forPath path: String, completion: @escaping (NSImage?) -> Void) {
+    if let cached = memoryCache.object(forKey: path as NSString) {
+      completion(cached)
+      return
+    }
+
+    lock.lock()
+    if failedPaths.contains(path) {
+      lock.unlock()
+      completion(nil)
+      return
+    }
+    if pendingRequests[path] != nil {
+      // Another row already requested this thumbnail. Wait for the same result instead of
+      // decoding the video again.
+      pendingRequests[path]?.append(completion)
+      lock.unlock()
+      return
+    }
+    pendingRequests[path] = [completion]
+    lock.unlock()
+
+    let width = Int(LayoutValue.thumbnailWidth.get() * 2)
+    queue.async { [weak self] in
+      guard let self else { return }
+
+      let rawImage = Self.readFromDisk(path: path)
+        ?? FFmpegController.generateThumbnail(forFile: path, atTime: 0, thumbWidth: Int32(width))
+      if let rawImage {
+        Self.writeToDisk(rawImage, path: path)
+      }
+      let image = rawImage.map {
+        Self.cropToFill($0, aspectRatio: LayoutValue.thumbnailWidth.get() / LayoutValue.thumbnailHeight.get())
+      }
+
+      DispatchQueue.main.async {
+        self.lock.lock()
+        let completions = self.pendingRequests.removeValue(forKey: path) ?? []
+        if image == nil {
+          self.failedPaths.insert(path)
+        }
+        self.lock.unlock()
+        if let image {
+          self.memoryCache.setObject(image, forKey: path as NSString)
+        }
+        completions.forEach { $0(image) }
+      }
+    }
+  }
+
+  // MARK: - Disk cache
+
+  /// The cache file name includes the size and modification date of the video so that a file
+  /// which is replaced by another video of the same name does not show a stale thumbnail.
+  private static func cacheFileURL(forPath path: String) -> URL {
+    var suffix = ""
+    if let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+       let size = attributes[.size] as? Int64,
+       let date = attributes[.modificationDate] as? Date {
+      suffix = "-\(size)-\(Int(date.timeIntervalSince1970))"
+    }
+    return cacheDirectory.appendingPathComponent("\(path.md5)\(suffix).png")
+  }
+
+  private static func readFromDisk(path: String) -> NSImage? {
+    let url = cacheFileURL(forPath: path)
+    guard FileManager.default.fileExists(atPath: url.path),
+          let image = NSImage(contentsOf: url) else { return nil }
+    return image
+  }
+
+  /// Crops the image around its center so that it fills the given aspect ratio. The thumbnail
+  /// cell displays images with a fixed size, so cropping avoids letterboxing bars around videos
+  /// whose aspect ratio differs from the cell.
+  private static func cropToFill(_ image: NSImage, aspectRatio: CGFloat) -> NSImage {
+    guard aspectRatio > 0,
+          let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+      return image
+    }
+    let size = CGSize(width: cgImage.width, height: cgImage.height)
+    var rect = CGRect(origin: .zero, size: size)
+    let currentRatio = size.width / size.height
+    if currentRatio > aspectRatio {
+      let width = size.height * aspectRatio
+      rect = CGRect(x: (size.width - width) / 2, y: 0, width: width, height: size.height)
+    } else if currentRatio < aspectRatio {
+      let height = size.width / aspectRatio
+      rect = CGRect(x: 0, y: (size.height - height) / 2, width: size.width, height: height)
+    } else {
+      return image
+    }
+    guard let cropped = cgImage.cropping(to: rect) else { return image }
+    return NSImage(cgImage: cropped, size: rect.size)
+  }
+
+  private static func writeToDisk(_ image: NSImage, path: String) {
+    let directory = cacheDirectory
+    Utility.createDirIfNotExist(url: directory)
+    guard let tiff = image.tiffRepresentation,
+          let rep = NSBitmapImageRep(data: tiff),
+          let data = rep.representation(using: .png, properties: [:]) else { return }
+    try? data.write(to: cacheFileURL(forPath: path))
   }
 }

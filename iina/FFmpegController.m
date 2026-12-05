@@ -343,6 +343,285 @@ return -1;\
   }
 }
 
+// MARK: - Generating Single Frame
+
+/// Allocates the RGBA frame, its buffer and the scaling context used to convert a decoded frame
+/// into an image. The result only depends on the size of the source frame, so it can be reused for
+/// all the frames of a video.
+/// - Returns: `YES` if everything was allocated, in which case all output parameters are set.
+static BOOL prepareRGBFrame(AVFrame **outFrame, uint8_t **outBuffer, struct SwsContext **outContext,
+                            AVFrame *source, int thumbWidth) {
+  int targetWidth = thumbWidth > 0 ? thumbWidth : 96;
+  // A frame that is already smaller than the requested width is left as is to avoid upscaling.
+  if (targetWidth > source->width) { targetWidth = source->width; }
+  int targetHeight = (int)lround((double)targetWidth * source->height / source->width);
+  if (targetHeight < 1) { targetHeight = 1; }
+
+  AVFrame *rgbFrame = av_frame_alloc();
+  if (!rgbFrame) { return NO; }
+  rgbFrame->format = AV_PIX_FMT_RGBA;
+  rgbFrame->width = targetWidth;
+  rgbFrame->height = targetHeight;
+
+  int bufferSize = av_image_get_buffer_size(rgbFrame->format, targetWidth, targetHeight, 1);
+  if (bufferSize <= 0) {
+    av_frame_free(&rgbFrame);
+    return NO;
+  }
+
+  uint8_t *buffer = (uint8_t *)av_malloc(bufferSize);
+  if (!buffer) {
+    av_frame_free(&rgbFrame);
+    return NO;
+  }
+
+  if (av_image_fill_arrays(rgbFrame->data, rgbFrame->linesize, buffer, rgbFrame->format,
+                           targetWidth, targetHeight, 1) < 0) {
+    av_freep(&buffer);
+    av_frame_free(&rgbFrame);
+    return NO;
+  }
+
+  struct SwsContext *context = sws_getContext(source->width, source->height, source->format,
+      targetWidth, targetHeight, rgbFrame->format, SWS_BILINEAR, NULL, NULL, NULL);
+  if (!context) {
+    av_freep(&buffer);
+    av_frame_free(&rgbFrame);
+    return NO;
+  }
+
+  *outFrame = rgbFrame;
+  *outBuffer = buffer;
+  *outContext = context;
+  return YES;
+}
+
+/// Returns `YES` if the frame is essentially black. Videos often show a black frame right after a
+/// seek (for example during a fade in), and such a frame is not useful as a thumbnail.
+static BOOL isFrameTooDark(AVFrame *rgbFrame) {
+  const uint8_t *data = rgbFrame->data[0];
+  const int linesize = rgbFrame->linesize[0];
+  long long sum = 0;
+  int count = 0;
+  // Sampling every fourth pixel is enough to tell a black frame from a frame with content.
+  for (int y = 0; y < rgbFrame->height; y += 4) {
+    const uint8_t *row = data + (size_t)y * linesize;
+    for (int x = 0; x < rgbFrame->width; x += 4) {
+      const uint8_t *pixel = row + (size_t)x * 4;
+      sum += pixel[0] + pixel[1] + pixel[2];
+      count += 3;
+    }
+  }
+  if (count == 0) { return YES; }
+  return (double)sum / count < 12.0;
+}
+
++ (NSImage *)generateThumbnailForFile:(nonnull NSString *)file
+                               atTime:(double)time
+                           thumbWidth:(int)thumbWidth
+{
+  // Variables holding objects that will need to be freed.
+  AVFormatContext *pFormatCtx = NULL;
+  AVCodecContext *pCodecCtx = NULL;
+  AVPacket *packet = NULL;
+  AVFrame *pFrame = NULL;
+  AVFrame *pFrameRGB = NULL;
+  uint8_t *pFrameRGBBuffer = NULL;
+  struct SwsContext *swsContext = NULL;
+  CGColorSpaceRef cgColorSpace = NULL;
+  CGContextRef cgContext = NULL;
+  CGImageRef cgImage = NULL;
+
+  @try {
+    int ret = avformat_open_input(&pFormatCtx, file.fileSystemRepresentation, NULL, NULL);
+    if (ret < 0) {
+      LOG_DEBUG(@"Cannot open file %@ to generate thumbnail: %s (%d)", file, av_err2str(ret), ret);
+      return NULL;
+    }
+
+    ret = avformat_find_stream_info(pFormatCtx, NULL);
+    if (ret < 0) {
+      LOG_DEBUG(@"Cannot get stream info for %@: %s (%d)", file, av_err2str(ret), ret);
+      return NULL;
+    }
+
+    // Find the first stream that is a real video stream. Cover artwork and timed thumbnails are
+    // skipped because they don't represent the content of the video.
+    int videoStream = -1;
+    for (int i = 0; i < pFormatCtx->nb_streams; i++) {
+      AVStream *stream = pFormatCtx->streams[i];
+      if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) { continue; }
+      if ((stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) { continue; }
+      if ((stream->disposition & AV_DISPOSITION_TIMED_THUMBNAILS) != 0) { continue; }
+      videoStream = i;
+      break;
+    }
+    if (videoStream < 0) {
+      LOG_DEBUG(@"No video stream found in %@", file);
+      return NULL;
+    }
+
+    AVStream *pVideoStream = pFormatCtx->streams[videoStream];
+    const AVCodec *pCodec = avcodec_find_decoder(pVideoStream->codecpar->codec_id);
+    if (!pCodec) {
+      LOG_DEBUG(@"Cannot get decoder codec for %@: %d", file, pVideoStream->codecpar->codec_id);
+      return NULL;
+    }
+
+    pCodecCtx = avcodec_alloc_context3(pCodec);
+    if (!pCodecCtx) {
+      LOG_DEBUG(@"Cannot alloc codec context for %@", file);
+      return NULL;
+    }
+    avcodec_parameters_to_context(pCodecCtx, pVideoStream->codecpar);
+    pCodecCtx->time_base = pVideoStream->time_base;
+
+    // Permit the codec to use multiple threads for decoding a frame, which speeds up the decoding
+    // of large frames. See the comment in createNSImageWithContentsOfURL for the details.
+    if (pCodec->capabilities & AV_CODEC_CAP_OTHER_THREADS) {
+      pCodecCtx->thread_count = 0;
+    }
+
+    ret = avcodec_open2(pCodecCtx, pCodec, NULL);
+    if (ret < 0) {
+      LOG_DEBUG(@"Cannot open codec for %@: %s (%d)", file, av_err2str(ret), ret);
+      return NULL;
+    }
+
+    // Decide which frames to decode. A non positive time means the caller wants a default
+    // position, which is a small offset into the video so that the opening titles are skipped.
+    double durationInSeconds = pFormatCtx->duration > 0 ? (double)pFormatCtx->duration / AV_TIME_BASE : 0;
+    double requestedSeconds = time;
+    if (requestedSeconds <= 0) {
+      // A tenth of the duration is used so that the opening titles are skipped. The five second
+      // lower bound keeps short videos from using their very first frames.
+      requestedSeconds = durationInSeconds > 0 ? MAX(durationInSeconds * 0.1, 5.0) : 0;
+    }
+    if (durationInSeconds > 0 && requestedSeconds >= durationInSeconds) {
+      requestedSeconds = durationInSeconds * 0.5;
+    }
+    // A video may show nothing but black frames around the default position, for example when it
+    // opens with a long fade in. The middle of the video is then tried as a second attempt.
+    double fallbackSeconds = durationInSeconds > 0 ? durationInSeconds * 0.5 : 0;
+    int attemptCount = (fallbackSeconds > 0 && fallbackSeconds != requestedSeconds) ? 2 : 1;
+
+    packet = av_packet_alloc();
+    pFrame = av_frame_alloc();
+    if (!packet || !pFrame) {
+      LOG_DEBUG(@"Cannot alloc packet or frame for %@", file);
+      return NULL;
+    }
+
+    // Decode frames until one that is not black is found. A single frame is not enough because
+    // many videos show a black frame right after a seek, for example during a fade in or at a
+    // keyframe boundary. The number of scanned frames is limited so that a genuinely dark video
+    // does not block the generation for too long.
+    const int maxFramesToScan = 120;
+    BOOL gotFrame = NO;
+    for (int attempt = 0; !gotFrame && attempt < attemptCount; attempt++) {
+      double seekSeconds = attempt == 0 ? requestedSeconds : fallbackSeconds;
+
+      // Seconds are converted to the stream's time base by dividing by the value of one time base
+      // unit, which is the opposite of av_q2d. Multiplying by av_q2d instead would seek to the
+      // beginning of the file, because a time base unit is much smaller than a second.
+      AVRational timeBase = pVideoStream->time_base;
+      int64_t startTime = pVideoStream->start_time == AV_NOPTS_VALUE ? 0 : pVideoStream->start_time;
+      int64_t seekTarget = startTime;
+      if (timeBase.num > 0) {
+        seekTarget += (int64_t)(seekSeconds * timeBase.den / timeBase.num);
+      }
+      // A failed seek is not fatal; in that case decoding starts from the beginning of the file.
+      if (av_seek_frame(pFormatCtx, videoStream, seekTarget, AVSEEK_FLAG_BACKWARD) >= 0) {
+        avcodec_flush_buffers(pCodecCtx);
+      }
+
+      int scannedFrames = 0;
+      while (!gotFrame && scannedFrames < maxFramesToScan &&
+             av_read_frame(pFormatCtx, packet) >= 0) {
+      @try {
+        if (packet->stream_index != videoStream) { continue; }
+
+        if (avcodec_send_packet(pCodecCtx, packet) < 0) { continue; }
+
+        while (!gotFrame && scannedFrames < maxFramesToScan) {
+          ret = avcodec_receive_frame(pCodecCtx, pFrame);
+          if (ret == AVERROR(EAGAIN)) { break; }
+          if (ret < 0) {
+            // The end of the stream or a broken packet. The frames decoded so far are still
+            // usable, so the scan simply stops here.
+            break;
+          }
+
+          scannedFrames++;
+          if (pFrame->width <= 0 || pFrame->height <= 0) { continue; }
+
+          // The conversion buffers only depend on the frame size, which is the same for all the
+          // frames of a video, so they are allocated once and reused for every scanned frame.
+          if (!pFrameRGB) {
+            if (!prepareRGBFrame(&pFrameRGB, &pFrameRGBBuffer, &swsContext, pFrame, thumbWidth)) {
+              LOG_DEBUG(@"Cannot prepare RGBA frame for %@", file);
+              return NULL;
+            }
+          }
+
+          sws_scale(swsContext, (const uint8_t* const *)pFrame->data, pFrame->linesize, 0,
+              pFrame->height, pFrameRGB->data, pFrameRGB->linesize);
+
+          // A black frame is not useful as a thumbnail, so the next one is tried.
+          if (isFrameTooDark(pFrameRGB)) { continue; }
+          gotFrame = YES;
+        }
+      } @finally {
+        av_packet_unref(packet);
+      }
+      }
+    }
+    if (!pFrameRGB) {
+      LOG_DEBUG(@"Cannot decode a frame from %@", file);
+      return NULL;
+    }
+
+    // The RGBA frame has already been scaled to its final size by prepareRGBFrame, so its size
+    // is used directly to create the bitmap context.
+    int targetWidth = pFrameRGB->width;
+    int targetHeight = pFrameRGB->height;
+
+    cgColorSpace = CGColorSpaceCreateDeviceRGB();
+    // The alpha channel is ignored: a decoded video frame is always opaque, and skipping it avoids
+    // a fully transparent image when the decoder leaves the alpha channel unset.
+    cgContext = CGBitmapContextCreate(pFrameRGB->data[0], targetWidth, targetHeight, 8,
+        pFrameRGB->linesize[0], cgColorSpace, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    if (!cgContext) {
+      LOG_DEBUG(@"Cannot create bitmap context for %@", file);
+      return NULL;
+    }
+    cgImage = CGBitmapContextCreateImage(cgContext);
+    if (!cgImage) {
+      LOG_DEBUG(@"Cannot create bitmap image for %@", file);
+      return NULL;
+    }
+
+    NSImage *image = [[NSImage alloc] initWithCGImage:cgImage size:NSMakeSize(targetWidth, targetHeight)];
+    if (!image) {
+      LOG_DEBUG(@"Cannot create image for %@", file);
+    }
+    return image;
+  }
+  @finally {
+    // All of these methods accept null, no need to check if the object was allocated.
+    CGImageRelease(cgImage);
+    CGContextRelease(cgContext);
+    CGColorSpaceRelease(cgColorSpace);
+    sws_freeContext(swsContext);
+    av_freep(&pFrameRGBBuffer);
+    av_frame_free(&pFrameRGB);
+    av_frame_free(&pFrame);
+    av_packet_free(&packet);
+    avcodec_free_context(&pCodecCtx);
+    avformat_close_input(&pFormatCtx);
+  }
+}
+
 // MARK: - Probing Video
 
 + (NSDictionary *)probeVideoInfoForFile:(nonnull NSString *)file

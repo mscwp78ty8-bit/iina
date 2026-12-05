@@ -66,8 +66,8 @@ class SidebarViewController: NSViewController {
   unowned let mainWindow: MainWindowController
   let prefObserver = Preference.Observer()
 
-  let iconConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .bold)
-  let compactIconConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
+  let iconConfig = NSImage.SymbolConfiguration(pointSize: 7, weight: .bold)
+  let compactIconConfig = NSImage.SymbolConfiguration(pointSize: 6, weight: .bold)
 
   var downShift: CGFloat = 0 {
     didSet {
@@ -134,7 +134,7 @@ class SidebarViewController: NSViewController {
     tabButtonsLeadingConstraint.isActive = true
     tabButtonsTrailingConstraint = view.trailingAnchor.constraint(equalTo: tabButtonsStackView.trailingAnchor)
     tabButtonsTrailingConstraint.isActive = true
-    tabButtonsHeightConstraint = tabButtonsStackView.heightAnchor.constraint(equalToConstant: 64)
+    tabButtonsHeightConstraint = tabButtonsStackView.heightAnchor.constraint(equalToConstant: 26)
     tabButtonsHeightConstraint.isActive = true
 
     if useTabView {
@@ -300,17 +300,12 @@ class SidebarViewController: NSViewController {
   }
 
   func updateTabButtonSize() {
-    // on macOS 26, window corner radius will be larger with a regular toolbar.
-    // should use the normal (non-compact) height if the sidebar is on the leading side.
-    let largeLeadingHeight = if #available(macOS 26.0, *) { isLeading } else { false }
-    let height: CGFloat = (isCompact && !largeLeadingHeight) ? 48 : 52
+    // The tab bar is kept at half the regular height so the list starts closer to the window's top.
+    let height: CGFloat = isCompact ? 24 : 26
     tabButtonsHeightConstraint.constant = height
 
-    if #available(macOS 26.0, *), !isCompact {
-      tabButtonsSegmentControl.controlSize = .extraLarge
-    } else {
-      tabButtonsSegmentControl.controlSize = .large
-    }
+    tabButtonsSegmentControl.controlSize = isCompact ? .small : .regular
+    tabButtonsSegmentControl.font = .systemFont(ofSize: isCompact ? 8 : 9)
 
     let config = isCompact ? compactIconConfig : iconConfig
     for tab in allTabs {
@@ -318,7 +313,7 @@ class SidebarViewController: NSViewController {
       tabButtonsSegmentControl.setImage(image, forSegment: tab.tag)
     }
 
-    closeSidebarBtnSizeConstraint.constant =  isCompact ? 28 : 36
+    closeSidebarBtnSizeConstraint.constant = isCompact ? 14 : 18
   }
 
   func updateTabButtonLayout() {
@@ -327,15 +322,17 @@ class SidebarViewController: NSViewController {
       $0.removeFromSuperview()
     }
     let isInFullScreen = player.mainWindow.fsState.isFullscreen
+    let chevronConfig = NSImage.SymbolConfiguration(
+      pointSize: isCompact ? 6 : 7, weight: .regular)
     if isLeading {
-      closeSidebarBtn.image = .sf("chevron.backward")
+      closeSidebarBtn.image = .sf("chevron.backward", withConfiguration: chevronConfig)
       tabButtonsLeadingConstraint.constant = isInFullScreen ? 10 : 96
       tabButtonsTrailingConstraint.constant = 10
       tabButtonsStackView.distribution = .equalSpacing
       tabButtonsStackView.addArrangedSubview(tabButtonsSegmentControl)
       tabButtonsStackView.addArrangedSubview(closeSidebarBtn)
     } else {
-      closeSidebarBtn.image = .sf("chevron.forward")
+      closeSidebarBtn.image = .sf("chevron.forward", withConfiguration: chevronConfig)
       tabButtonsLeadingConstraint.constant = 10
       tabButtonsTrailingConstraint.constant = 10
       tabButtonsStackView.distribution = .equalSpacing

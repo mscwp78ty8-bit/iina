@@ -1601,6 +1601,9 @@ class PlayerCore: NSObject {
   /// - Parameter pos: Position of the entry in the playlist to be played.
   func playFileInPlaylist(_ pos: Int) {
     mainWindow.videoView.displayActive()
+    // The user picked the entry from the list, which is already on screen, so there is no need for
+    // the playlist sidebar to scroll the playing entry into view.
+    shouldScrollPlaylistToPlayingEntry = false
     // Save the current entry's playback position before switching, otherwise mpv never writes
     // a watch later config for it and switching back would restart from the beginning.
     savePlaybackPosition()
@@ -1611,6 +1614,14 @@ class PlayerCore: NSObject {
     mpv.command(.playlistPlayIndex, args: [String(pos)], level: .verbose)
     getPlaylist()
   }
+
+  /// Whether the playlist sidebar should scroll the playing entry into the middle of the list.
+  ///
+  /// Navigation commands such as the keyboard shortcuts for the previous and next entry can move
+  /// playback to an entry that is outside the visible part of the playlist, so the sidebar scrolls
+  /// the playing entry into view. This flag is set when such a command is issued and cleared once
+  /// the sidebar has handled it, so that switching entries by clicking the list does not scroll.
+  var shouldScrollPlaylistToPlayingEntry = false
 
   /// Play the next or the previous entry in the playlist.
   /// - Important: This method will ensure playback is paused before changing the position in the playlist. If playback is not
@@ -1633,6 +1644,9 @@ class PlayerCore: NSObject {
       seek(absoluteSecond: 0)
     } else {
       mainWindow.videoView.displayActive()
+      // The entry that will be playing may be outside the visible part of the playlist sidebar,
+      // so ask it to scroll that entry into view once the switch has taken place.
+      shouldScrollPlaylistToPlayingEntry = true
       // Save the current entry's playback position before switching, otherwise mpv never writes
       // a watch later config for it and switching back would restart from the beginning.
       savePlaybackPosition()

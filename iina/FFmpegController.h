@@ -56,6 +56,19 @@
 - (void)generateThumbnailForFile:(nonnull NSString *)file
                       thumbWidth:(int)thumbWidth;
 
+/// Decodes a single frame from the video and returns it as an image. Used to provide the
+/// thumbnails shown in the playlist. This method blocks until the frame has been decoded, so
+/// it should be called on a background thread.
+/// - Parameters:
+///   - file: Path of the video file.
+///   - time: Position in seconds of the frame to decode. Pass a value <= 0 to let this method
+///     pick a sensible default position.
+///   - thumbWidth: Width in pixels of the returned image. The height is scaled accordingly.
+/// - Returns: An image containing the decoded frame, or null if the frame could not be decoded.
++ (nullable NSImage *)generateThumbnailForFile:(nonnull NSString *)file
+                                        atTime:(double)time
+                                    thumbWidth:(int)thumbWidth;
+
 /// Read artwork from the file with the given URL.
 ///
 /// This method will open the file and search the streams for one that contains front cover artwork. If found the image data will be read

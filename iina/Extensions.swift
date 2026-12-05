@@ -817,6 +817,7 @@ extension NSWindow.Level {
 
 extension NSUserInterfaceItemIdentifier {
   static let isChosen = NSUserInterfaceItemIdentifier("IsChosen")
+  static let thumbnail = NSUserInterfaceItemIdentifier("Thumbnail")
   static let trackId = NSUserInterfaceItemIdentifier("TrackId")
   static let trackName = NSUserInterfaceItemIdentifier("TrackName")
   static let key = NSUserInterfaceItemIdentifier("Key")

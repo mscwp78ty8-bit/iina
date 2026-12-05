@@ -39,6 +39,10 @@ class PlaylistViewController: SidebarViewController {
     Preference.bool(for: .compactUI) || player.isInMiniPlayer
   }
 
+  override var widthRange: ClosedRange<CGFloat> {
+    200...360
+  }
+
   override func getTabView(for tab: SidebarViewController.TabType) -> SidebarPane {
     return switch tab {
     case .playlist: SidebarPlaylistPane(player: player)
@@ -71,4 +75,3 @@ class PlaylistViewController: SidebarViewController {
   }
 
 }
-
