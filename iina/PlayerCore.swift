@@ -1601,6 +1601,9 @@ class PlayerCore: NSObject {
   /// - Parameter pos: Position of the entry in the playlist to be played.
   func playFileInPlaylist(_ pos: Int) {
     mainWindow.videoView.displayActive()
+    // Save the current entry's playback position before switching, otherwise mpv never writes
+    // a watch later config for it and switching back would restart from the beginning.
+    savePlaybackPosition()
     if !mpv.getFlag(MPVOption.PlaybackControl.pause) {
       log("Pausing playback before playing entry at index \(pos) in the playlist")
       mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
@@ -1630,6 +1633,9 @@ class PlayerCore: NSObject {
       seek(absoluteSecond: 0)
     } else {
       mainWindow.videoView.displayActive()
+      // Save the current entry's playback position before switching, otherwise mpv never writes
+      // a watch later config for it and switching back would restart from the beginning.
+      savePlaybackPosition()
       if !mpv.getFlag(MPVOption.PlaybackControl.pause) {
         log("Pausing playback before playing \(nextMedia ? "next" : "previous") entry in playlist")
         mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)

@@ -689,6 +689,15 @@ extension NSImage {
     return image
   }
 
+  /// The play/pause PDF glyphs are drawn at the full 24pt of their canvas, which makes them look
+  /// much larger than the ~14pt SF Symbols used by the OSC toolbar buttons. This returns a copy
+  /// scaled down so both look consistent.
+  static func oscGlyph(_ name: String, pointSize: CGFloat = 16) -> NSImage? {
+    guard let image = NSImage(named: name)?.copy() as? NSImage else { return nil }
+    image.size = NSSize(width: pointSize, height: pointSize)
+    return image
+  }
+
   /// `cornerRadius`: if greater than 0, round the corners by this radius
   func resized(newWidth: Int, newHeight: Int, cornerRadius: CGFloat = 0) -> NSImage {
     if let cgImageNew = cgImage?.resized(newWidth: newWidth, newHeight: newHeight, cornerRadius: cornerRadius) {

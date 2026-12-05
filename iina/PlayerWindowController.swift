@@ -206,8 +206,8 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
         self.updateTitle()
     }
 
-    self.playButton = NSButton(image: .play, target: self, action: #selector(playButtonAction))
-    playButton.alternateImage = .pause
+    self.playButton = NSButton(image: NSImage.oscGlyph("play") ?? .play, target: self, action: #selector(playButtonAction))
+    playButton.alternateImage = NSImage.oscGlyph("pause") ?? .pause
 
     self.muteButton = VolumeButton(player: player, target: self, action: #selector(muteButtonAction))
     muteButton.size(width: 24, height: 24)
@@ -656,7 +656,7 @@ class PlayerWindowController: NSWindowController, NSWindowDelegate {
   
   func updatePlayButtonState(paused: Bool) {
     guard loaded else { return }
-    playButton.image = NSImage(named: paused ? "play" : "pause")
+    playButton.image = NSImage.oscGlyph(paused ? "play" : "pause") ?? NSImage(named: paused ? "play" : "pause")
   }
 
   /** This method will not set `isOntop`! */
