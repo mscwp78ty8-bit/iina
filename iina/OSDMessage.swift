@@ -34,11 +34,11 @@ fileprivate func makeAttributedString(
 ) -> NSAttributedString? {
   let attrString = NSMutableAttributedString()
   attrString.append(NSAttributedString(string: part1, attributes: [
-    .font: NSFont.monospacedDigitSystemFont(ofSize: part1FontSize, weight: .regular),
+    .font: NSFont.systemFont(ofSize: part1FontSize, weight: .regular),
     .foregroundColor: part1IsSecondary ? NSColor.secondaryLabelColor : NSColor.labelColor,
   ]))
   attrString.append(NSAttributedString(string: part2, attributes: [
-    .font: NSFont.monospacedDigitSystemFont(ofSize: part2FontSize, weight: .regular),
+    .font: NSFont.systemFont(ofSize: part2FontSize, weight: .regular),
     .foregroundColor: part2IsSecondary ? NSColor.secondaryLabelColor : NSColor.labelColor,
   ]))
   return attrString

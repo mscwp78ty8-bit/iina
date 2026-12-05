@@ -14,7 +14,6 @@ fileprivate extension LayoutValue {
 
 class OSCBottomView: NSView {
   weak var mainWindow: MainWindowController!
-  private let prefObserver = Preference.Observer()
 
   var oscView: TimeLabelOverflowedStackView!
 
@@ -39,6 +38,7 @@ class OSCBottomView: NSView {
     oscView.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(oscView)
     oscView.padding(.vertical(.oscPadding), .trailing(.oscPadding), .leading(.oscPaddingLeading))
+    translucentView.style = .transparent
     translucentView.setContent(container)
 
     addSubview(translucentView)
@@ -47,10 +47,6 @@ class OSCBottomView: NSView {
     leadingConstraint.isActive = true
     trailingConstraint = trailingAnchor.constraint(equalTo: translucentView.trailingAnchor, constant: 0)
     trailingConstraint.isActive = true
-
-    prefObserver.add(.useLiquidGlassOSC, runNow: true) { [unowned self] _ in
-      translucentView.setStyle(Preference.liquidGlass(.osc) ? .liquidGlass : .visualEffect)
-    }
   }
 
   @MainActor required init?(coder: NSCoder) {

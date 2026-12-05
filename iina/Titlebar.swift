@@ -23,11 +23,15 @@ class Titlebar: NSView {
   /// Default inset for the title container from the leading edge — clears the traffic lights.
   static let docIconLeadingPadding: CGFloat = 86
 
+  /// Font used by the window title. Shared with the OSD so both read as one style.
+  static let titleFontSize: CGFloat = 11
+  static var titleFont: NSFont { .systemFont(ofSize: titleFontSize, weight: .regular) }
+
   private let accessoryIconConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
 
   let useSystemTitle = false
 
-  var isTransparent = false {
+  var isTransparent = true {
     didSet {
       updateShadow()
     }
@@ -104,6 +108,9 @@ class Titlebar: NSView {
     titleBarBottomBorder.fillColor = .titleBarBorder
     titleBarBottomBorder.padding(.horizontal, .bottom).size(height: 1)
 
+    background.isHidden = true
+    titleBarBottomBorder.isHidden = true
+
     onTopButton.size(height: 16)
     onTopButton.imageScaling = .scaleProportionallyDown
     onTopButton.translatesAutoresizingMaskIntoConstraints = false
@@ -161,11 +168,11 @@ class Titlebar: NSView {
       docIcon.translatesAutoresizingMaskIntoConstraints = false
       titlebarContainer.addSubview(docIcon)
       docIcon.padding(.leading(greaterThan: Titlebar.docIconLeadingPadding))
-        .center(.y).size(width: 16, height: 16)
+        .center(.y).size(width: 0, height: 16)
 
       self.titleTextField = NSTextField(labelWithString: window.title)
       titleTextField.translatesAutoresizingMaskIntoConstraints = false
-      titleTextField.font = .titleBarFont(ofSize: 13)
+      titleTextField.font = Titlebar.titleFont
       titleTextField.lineBreakMode = .byTruncatingMiddle
       titleTextField.setContentCompressionResistancePriority(.init(200), for: .horizontal)
       titleTextField.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -267,9 +274,7 @@ class Titlebar: NSView {
   }
 
   func updateTitle() {
-    guard let titleTextField,
-          let docIcon,
-          let window = mainWindow.window else { return }
+    guard let titleTextField, let docIcon else { return }
 
     let info = mainWindow.player.info
     titleTextField.stringValue = if info.isNetworkResource {
@@ -280,18 +285,18 @@ class Titlebar: NSView {
       ""
     }
 
-    let filename = window.representedFilename
-    docIcon.image = filename.isEmpty ? nil : NSWorkspace.shared.icon(forFile: filename)
+    docIcon.image = nil
   }
 
   func setLeadingConstraint(_ constant: CGFloat, animated: Bool = true) {
+    let leading = constant == 0 ? Titlebar.docIconLeadingPadding : constant + 8
     if animated {
-      titleLeadingConstraint.animator().constant = constant == 0 ? 0 : constant + 8
+      titleLeadingConstraint.animator().constant = leading
       oscLeadingConstraint.animator().constant = constant + 6
       backgroundLeadingConstraint.animator().constant = constant
       titleCenterConstraint?.animator().constant = constant / 2
     } else {
-      titleLeadingConstraint.constant = constant == 0 ? 0 : constant + 8
+      titleLeadingConstraint.constant = leading
       oscLeadingConstraint.constant = constant + 6
       backgroundLeadingConstraint.constant = constant
       titleCenterConstraint?.constant = constant / 2
@@ -353,9 +358,6 @@ class Titlebar: NSView {
       item.title = FileManager.default.displayName(atPath: pathURL.path)
       item.image = NSWorkspace.shared.icon(forFile: pathURL.path)
       item.image?.size = NSSize(width: 16, height: 16)
-      if #available(macOS 27.0, *) {
-        item.preferredImageVisibility = .visible
-      }
       // Choosing a folder reveals the next path component in it; the document itself does nothing.
       if index > 0 {
         item.representedObject = components[index - 1]

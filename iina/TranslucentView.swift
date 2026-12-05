@@ -10,6 +10,7 @@ class TranslucentView: NSView {
   enum Style {
     case liquidGlass
     case visualEffect
+    case transparent
   }
 
   private var liquidGlassCornerRadius: CGFloat
@@ -88,6 +89,14 @@ class TranslucentView: NSView {
       wrapper.padding(.all)
       view.wantsLayer = true
       view.layer?.cornerRadius = vevCornerRadius
+      container = view
+    case .transparent:
+      let view = NSView()
+      view.translatesAutoresizingMaskIntoConstraints = false
+      view.wantsLayer = true
+      view.layer?.backgroundColor = .clear
+      view.addSubview(wrapper)
+      wrapper.padding(.all)
       container = view
     }
 

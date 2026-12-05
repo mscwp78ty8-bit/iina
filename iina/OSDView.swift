@@ -52,7 +52,7 @@ class OSDView: TranslucentView {
     progressBar.heightAnchor.constraint(equalToConstant: 12).isActive = true
     progressBar.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
-    super.init(liquidGlassCornerRadius: 16, vevCornerRadius: 10, padding: (16, 8))
+    super.init(liquidGlassCornerRadius: 16, vevCornerRadius: 10, padding: (10, 2))
 
     stackView.addArrangedSubview(titleStack)
     stackView.addArrangedSubview(secondaryLabel)
@@ -65,10 +65,9 @@ class OSDView: TranslucentView {
   }
 
   func updateViews(fromMessage message: OSDMessage, player: PlayerCore) {
-    let textSize = CGFloat(Preference.float(for: .osdTextSize))
+    let textSize = Titlebar.titleFontSize
     let iconSize = textSize * 0.8
-    let smallTextSize = (textSize * 0.9).clamped(to: 11...25)
-    let secondaryTextSize = (textSize * 0.5).clamped(to: 11...25)
+    let smallTextSize = textSize
 
     // data for mustache rendering
     let duration = player.info.videoDuration
@@ -82,8 +81,8 @@ class OSDView: TranslucentView {
       "chapterCount": player.info.chapters.count.description
     ]
 
-    label.font = NSFont.monospacedDigitSystemFont(ofSize: textSize, weight: .regular)
-    secondaryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: secondaryTextSize, weight: .regular)
+    label.font = Titlebar.titleFont
+    secondaryLabel.font = Titlebar.titleFont
 
     let (osdString, osdType) = message.titleAndType()
     let renderedLabel = try! (try! Template(string: osdString)).render(osdData)

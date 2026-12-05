@@ -15,7 +15,6 @@ fileprivate extension LayoutValue {
 class OSCFloatingView: TranslucentView {
   private let width: CGFloat = 460
   weak var mainWindow: MainWindowController!
-  private let prefObserver = Preference.Observer()
 
   var oscTopView: NSStackView!
   var oscBottomView: TimeLabelOverflowedStackView!
@@ -57,9 +56,7 @@ class OSCFloatingView: TranslucentView {
 
     widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
 
-    prefObserver.add(.useLiquidGlassOSC, runNow: true) { [unowned self] _ in
-      setStyle(Preference.liquidGlass(.osc) ? .liquidGlass : .visualEffect)
-    }
+    setStyle(.transparent, force: true)
 
     NotificationCenter.default
       .addObserver(forName: .iinaSidebarStatusChanged, object: nil, queue: .main) { [weak self] _ in

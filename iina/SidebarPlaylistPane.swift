@@ -124,6 +124,8 @@ class SidebarPlaylistPane: NSView, SidebarPane {
 
     let buttonStack = ui.hStack(spacing: 8)
     buttonStack.distribution = .gravityAreas
+    // Dim the playlist toolbar controls to 60% opacity.
+    buttonStack.alphaValue = 0.6
 
     [loopBtn, shuffleBtn, sortBtn].forEach {
       buttonStack.addView($0, in: .leading)
