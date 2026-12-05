@@ -90,6 +90,10 @@ class SidebarController: NSObject {
   )
   var sideBars: [Panel] { [leadingSidebar, trailingSidebar] }
 
+  /// How much the window was widened on `side` to make room for a docked sidebar.
+  /// Used to restore the original window width when the sidebar is hidden.
+  private var sidebarWindowExpansion: [Side: CGFloat] = [:]
+
   /// Set while the user is dragging a sidebar's resize handle. Drives cursor change.
   var resizingSidebarSide: Side? {
     didSet {
@@ -190,8 +194,6 @@ class SidebarController: NSObject {
     }) {
       resizingSidebarSide = panel.side
       return true
-    } else if !isEventCoveringVisibleSidebar(event) && isAnyVisible {
-      return true
     }
     return false
   }
@@ -206,6 +208,14 @@ class SidebarController: NSObject {
     let maxWidth = max(range.lowerBound, min(sidebarMaxWidth, range.upperBound))
     let clamped = newWidth.clamped(to: range.lowerBound...maxWidth)
     panel.widthConstraint.constant = clamped
+    // Keep the docked sidebar's width reserved on the video: grow/shrink the window along with
+    // the drag so the video area is never covered.
+    if let docking = dockingLayout(for: side, panelWidth: clamped + panel.visibleEdgeMargin) {
+      sidebarWindowExpansion[side] = docking.expansion
+      mainWindow.recordSidebarVideoInset(docking.inset, for: side)
+      mainWindow.sidebarVideoInsetConstraint(for: side)?.constant = docking.inset
+      mainWindow.window?.setFrame(docking.frame, display: true)
+    }
     // Keep the title text container flush against the (resizing) sidebar's inner edge — this also
     // triggers Titlebar.layout(), which refreshes the fade mask off the new sidebar frame.
     setTitlebarConstraint(
@@ -216,7 +226,7 @@ class SidebarController: NSObject {
     return true
   }
 
-  /// Handles mouseUp for sidebar concerns (finishing a resize, or click-outside-to-dismiss).
+  /// Handles mouseUp for sidebar concerns (finishing a resize).
   /// Returns true if the event was consumed.
   func handleMouseUp(_ event: NSEvent) -> Bool {
     if let side = resizingSidebarSide {
@@ -224,11 +234,6 @@ class SidebarController: NSObject {
       let panel = sideBar(for: side)
       let key: Preference.Key = side == .leading ? .leadingSidebarWidth : .trailingSidebarWidth
       Preference.set(Int(panel.widthConstraint.constant), for: key)
-      return true
-    }
-    let isSingleClick = event.clickCount <= 1 && mainWindow.videoView.lastEventId == event.eventNumber
-    if isSingleClick && isAnyVisible && Preference.bool(for: .edgeToEdgeVideo) && !isEventCoveringVisibleSidebar(event) {
-      hideAllSideBars()
       return true
     }
     return false
@@ -251,6 +256,89 @@ class SidebarController: NSObject {
   private var sidebarMaxWidth: CGFloat {
     guard let window = mainWindow.window else { return .greatestFiniteMagnitude }
     return window.frame.width * 0.8
+  }
+
+  // MARK: - Docking layout
+
+  /// The frame and video inset produced by docking a sidebar.
+  private struct DockingLayout {
+    /// New window frame.
+    let frame: NSRect
+    /// How much the window grows horizontally.
+    let expansion: CGFloat
+    /// Width reserved on the video container's edge so the video is never covered.
+    let inset: CGFloat
+  }
+
+  /// The width the window would have if `side`'s sidebar were not docked.
+  private func baseWindowWidth(for side: Side) -> CGFloat {
+    guard let window = mainWindow.window else { return 0 }
+    return window.frame.width - (sidebarWindowExpansion[side] ?? 0)
+  }
+
+  /// Computes the docking layout for a sidebar `panelWidth` wide.
+  ///
+  /// The video keeps its size whenever the window can grow by the sidebar's width without leaving
+  /// the screen. When there is not enough room, the window grows up to the screen edge and the
+  /// video area shrinks by the remainder, so the sidebar never covers the video.
+  private func dockingLayout(for side: Side, panelWidth: CGFloat) -> DockingLayout? {
+    guard let window = mainWindow.window, let screen = window.screen,
+          !mainWindow.fsState.isFullscreen, window.isVisible,
+          panelWidth.isFinite, panelWidth > 0 else { return nil }
+    let visible = screen.visibleFrame
+    let frame = window.frame
+    guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.width.isFinite, frame.height.isFinite, visible.width.isFinite else { return nil }
+    let minWidth = AppData.mainWindowMinSize.width
+    let baseWidth = max(baseWindowWidth(for: side), minWidth)
+    let targetWidth = max(baseWidth, min(baseWidth + panelWidth, visible.width))
+    let expansion = targetWidth - baseWidth
+    let inset = min(panelWidth, max(0, targetWidth - 160))
+    var newFrame = frame
+    newFrame.size.width = targetWidth
+    if targetWidth <= visible.width {
+      if visuallyOnLeft(side) {
+        // Keep the right edge in place and grow to the left.
+        newFrame.origin.x = frame.maxX - targetWidth
+        if newFrame.minX < visible.minX {
+          newFrame.origin.x = visible.minX
+        }
+      } else {
+        // Keep the left edge in place and grow to the right, shifting left if the screen ends.
+        newFrame.origin.x = frame.minX
+        if newFrame.maxX > visible.maxX {
+          newFrame.origin.x = max(visible.maxX - targetWidth, visible.minX)
+        }
+      }
+    }
+    guard newFrame.origin.x.isFinite, newFrame.width.isFinite,
+          newFrame.width >= minWidth, newFrame.height >= AppData.mainWindowMinSize.height else {
+      return nil
+    }
+    return DockingLayout(frame: newFrame, expansion: expansion, inset: inset)
+  }
+
+  /// Records the docking layout so the window can be restored when the sidebar is hidden.
+  private func applyDockingLayout(_ layout: DockingLayout, for side: Side) {
+    sidebarWindowExpansion[side] = layout.expansion
+    mainWindow.recordSidebarVideoInset(layout.inset, for: side)
+  }
+
+  /// Frame used to un-dock a sidebar: shrinks the window back by the amount it grew.
+  private func undockedFrame(for side: Side) -> NSRect? {
+    guard let window = mainWindow.window, !mainWindow.fsState.isFullscreen, window.isVisible else {
+      return nil
+    }
+    let expansion = sidebarWindowExpansion[side] ?? 0
+    guard expansion.isFinite, expansion > 0 else { return nil }
+    var frame = window.frame
+    guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+          frame.width.isFinite, frame.height.isFinite else { return nil }
+    frame.size.width = max(AppData.mainWindowMinSize.width, frame.width - expansion)
+    if visuallyOnLeft(side) {
+      frame.origin.x = window.frame.maxX - frame.width
+    }
+    return frame
   }
 
   // MARK: - Show
@@ -297,6 +385,18 @@ class SidebarController: NSObject {
     let panel = sideBar(for: side(for: type))
     let width = viewController.width.clamped(to: 0...sidebarMaxWidth)
     let margin = panel.visibleEdgeMargin
+    let panelWidth = width + margin
+
+    // Docking the sidebar widens the window instead of covering the video, so the window aspect
+    // ratio has to follow the docked frame; otherwise the video area would also grow vertically.
+    let docking = dockingLayout(for: panel.side, panelWidth: panelWidth)
+    if let docking {
+      applyDockingLayout(docking, for: panel.side)
+      mainWindow.lockWindowAspectRatioForSidebar(dockedFrame: docking.frame)
+      // Apply the reserved video inset together with the window frame so the video keeps its size
+      // and does not wobble while the panel slides in.
+      mainWindow.sidebarVideoInsetConstraint(for: panel.side)?.constant = docking.inset
+    }
 
     panel.animationState = .willShow
     panel.widthConstraint.constant = width
@@ -312,6 +412,14 @@ class SidebarController: NSObject {
     panel.view.setContent(viewController.view)
     viewController.view.padding(.all)
     viewController.downShift = 0
+
+    // Resize the window before the slide animation starts. Animating an `NSWindow` frame from an
+    // animation change/completion handler can collide with the frame animations IINA starts
+    // elsewhere (video size changes, full screen transitions, OSD) and traps inside AppKit's
+    // animation bookkeeping, so the frame is applied up front without animation.
+    if let targetFrame = docking?.frame {
+      mainWindow.window?.setFrame(targetFrame, display: true, animate: false)
+    }
 
     NSAnimationContext.runAnimationGroup({ context in
       context.duration = AccessibilityPreferences.adjustedDuration(SideBarAnimationDuration)
@@ -344,6 +452,7 @@ class SidebarController: NSObject {
       return
     }
     let currWidth = panel.widthConstraint.constant
+    let undocked = undockedFrame(for: side)
     panel.status = .hidden
     panel.animationState = .willHide
     mainWindow.setWindowToolbar()
@@ -356,6 +465,8 @@ class SidebarController: NSObject {
       } else {
         panel.edgeConstraint.animator().constant = -currWidth
       }
+      // The window frame is intentionally left untouched here: shrinking it while AppKit is running
+      // a frame animation traps inside `-[NSWindow _adjustNeedsDisplayRegionForNewFrame:]`.
       setTitlebarConstraint(for: panel.side, 0, animated: !useFadeForSidebar)
     }) {
       // A new show may have started during the hide animation; only finalize if we still mean to hide.
@@ -369,7 +480,22 @@ class SidebarController: NSObject {
         panel.edgeConstraint.constant = -currWidth
         panel.view.alphaValue = 1
       }
+      self.sidebarWindowExpansion[side] = 0
+      self.mainWindow.recordSidebarVideoInset(0, for: side)
+      // Give the reserved width back to the video and shrink the window by the amount it grew while
+      // docked. Both happen together so the video keeps its size instead of jumping.
+      self.mainWindow.sidebarVideoInsetConstraint(for: side)?.constant = 0
+      if let undocked {
+        self.mainWindow.window?.setFrame(undocked, display: true, animate: false)
+      }
       panel.animationState = .hidden
+      if !self.isAnyVisible {
+        // Restoring the aspect ratio touches the window while AppKit is still finishing the
+        // animation, so defer it to the next run loop turn.
+        DispatchQueue.main.async {
+          self.mainWindow.restoreWindowAspectRatioAfterSidebar()
+        }
+      }
       self.mainWindow.window?.resetCursorRects()
       after()
     }

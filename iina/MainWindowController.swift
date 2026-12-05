@@ -359,9 +359,10 @@ class MainWindowController: PlayerWindowController {
     case PK.compactUI.rawValue:
       setWindowToolbar()
     case PK.useLiquidGlassOSD.rawValue:
-      [timePreviewView, osdView, additionalInfoView, bufferIndicatorView].forEach {
+      [timePreviewView, additionalInfoView, bufferIndicatorView].forEach {
         $0?.setStyle(Preference.liquidGlass(.osd) ? .liquidGlass : .visualEffect)
       }
+      osdView.setStyle(.transparent, force: true)
     case PK.enableLiveText.rawValue:
       if #available(macOS 13, *), let newValue = change[.newKey] as? Bool {
         let buttons = oscToolbarView.subviews as! [NSButton]
@@ -422,6 +423,8 @@ class MainWindowController: PlayerWindowController {
 
   private var videoViewConstraints: [NSLayoutConstraint.Attribute: NSLayoutConstraint] = [:]
   private var videoContainerConstraints: [NSLayoutConstraint.Attribute: NSLayoutConstraint] = [:]
+  /// Width reserved on the video container's horizontal edges by docked sidebars.
+  private var sidebarVideoInsets: [SidebarController.Side: CGFloat] = [:]
 
   override var mouseActionDisabledViews: [NSView?] {
     sidebars.mouseActionDisabledViews + [currentControlBar, titleBarView]
@@ -522,6 +525,8 @@ class MainWindowController: PlayerWindowController {
 
     self.oscVolumeView = NSView()
     oscVolumeView.translatesAutoresizingMaskIntoConstraints = false
+    // Volume area is hidden.
+    oscVolumeView.isHidden = true
 
     volumeSlider.size(width: 70)
 
@@ -549,7 +554,13 @@ class MainWindowController: PlayerWindowController {
       button!.bezelStyle = .smallSquare
       button!.isBordered = false
       button!.size(width: 24, height: 24)
+      // Glyphs sit on a fully transparent background; render them at 40% opacity.
+      button!.alphaValue = 0.4
     }
+
+    // Only the play/pause button is kept in the control bar.
+    leftArrowButton.isHidden = true
+    rightArrowButton.isHidden = true
 
     self.oscSpeedLabelLeftContainer = NSView()
     self.oscSpeedLabelRightContainer = NSView()
@@ -588,23 +599,36 @@ class MainWindowController: PlayerWindowController {
       label!.textColor = .secondaryLabelColor
       label!.alignment = .center
       label!.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-      label!.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+      let minWidth = label!.widthAnchor.constraint(greaterThanOrEqualToConstant: 46)
+      minWidth.priority = .defaultHigh
+      minWidth.isActive = true
+      label!.alphaValue = 0.4
     }
     oscSliderView.translatesAutoresizingMaskIntoConstraints = false
     oscSliderView.addSubview(leftLabel)
     oscSliderView.addSubview(rightLabel)
     oscSliderView.addSubview(playSlider)
-    leftLabel.padding(.leading(2)).spacing(.trailing(2), to: playSlider)
-      .center(.y, with: playSlider)
-    rightLabel.padding(.trailing(2)).spacing(.leading(2), to: playSlider)
-      .center(.y, with: playSlider)
+
+    // Keep the timeline centered in the control bar and half of its width.
+    let sliderWidth = playSlider.widthAnchor.constraint(equalTo: oscSliderView.widthAnchor, multiplier: 0.5)
+    sliderWidth.priority = .defaultHigh
+    sliderWidth.isActive = true
+    playSlider.centerXAnchor.constraint(equalTo: oscSliderView.centerXAnchor).isActive = true
+
+    // Time labels hug the ends of the slider but never dictate its position.
+    leftLabel.trailingAnchor.constraint(equalTo: playSlider.leadingAnchor, constant: -2).isActive = true
+    leftLabel.leadingAnchor.constraint(greaterThanOrEqualTo: oscSliderView.leadingAnchor, constant: 2).isActive = true
+    leftLabel.centerYAnchor.constraint(equalTo: playSlider.centerYAnchor).isActive = true
+    rightLabel.leadingAnchor.constraint(equalTo: playSlider.trailingAnchor, constant: 2).isActive = true
+    rightLabel.trailingAnchor.constraint(lessThanOrEqualTo: oscSliderView.trailingAnchor, constant: -2).isActive = true
+    rightLabel.centerYAnchor.constraint(equalTo: playSlider.centerYAnchor).isActive = true
     playSlider.padding(.vertical(6))
 
     // osd
 
     osdView.padding(.trailing(greaterThan: 8), .bottom(greaterThan: 8))
-      .spacing(.top(8), to: titleBarView)
-      .spacing(.leading(8), to: sidebars.leadingSidebar.view)
+      .spacing(.top(-8), to: titleBarView)
+      .spacing(.leading(0), to: sidebars.leadingSidebar.view)
 
     // additional info view
 
@@ -618,9 +642,10 @@ class MainWindowController: PlayerWindowController {
     bufferIndicatorView.center()
     bufferIndicatorView.update()
 
-    [timePreviewView, osdView, additionalInfoView, bufferIndicatorView].forEach {
+    [timePreviewView, additionalInfoView, bufferIndicatorView].forEach {
       $0?.setStyle(Preference.liquidGlass(.osd) ? .liquidGlass : .visualEffect)
     }
+    osdView.setStyle(.transparent, force: true)
 
     // titlebar
 
@@ -647,6 +672,8 @@ class MainWindowController: PlayerWindowController {
     let buttons = (Preference.array(for: .controlBarToolbarButtons) as? [Int] ?? []).compactMap(Preference.ToolBarButton.init(rawValue:))
     updateArrowButtons()
     setupOSCToolbarButtons(buttons)
+    // The control bar background stays transparent; only the toolbar icons are 80% opaque.
+    oscToolbarView.alphaValue = 0.8
 
     // fade-able views
 
@@ -872,10 +899,18 @@ class MainWindowController: PlayerWindowController {
 
     layoutSides.forEach { videoContainerConstraints[$0].flatMap(cv.removeConstraint) }
     if Preference.bool(for: .edgeToEdgeVideo) {
-      layoutSides.forEach { attr in
-        videoContainerConstraints[attr] = NSLayoutConstraint(item: videoViewContainer!, attribute: attr, relatedBy: .equal,
-                                                        toItem: cv, attribute: attr, multiplier: 1, constant: 0)
-      }
+      videoContainerConstraints[.top] = NSLayoutConstraint(item: videoViewContainer!, attribute: .top, relatedBy: .equal,
+                                                           toItem: cv, attribute: .top, multiplier: 1, constant: 0)
+      videoContainerConstraints[.bottom] = NSLayoutConstraint(item: videoViewContainer!, attribute: .bottom, relatedBy: .equal,
+                                                              toItem: cv, attribute: .bottom, multiplier: 1, constant: 0)
+      // Sidebars are docked, not overlaid: the video container keeps the sidebar's width clear on
+      // its horizontal edges so the video is never covered while a sidebar is visible.
+      videoContainerConstraints[.leading] = NSLayoutConstraint(item: videoViewContainer!, attribute: .leading, relatedBy: .equal,
+                                                                toItem: cv, attribute: .leading, multiplier: 1,
+                                                                constant: sidebarVideoInsets[.leading] ?? 0)
+      videoContainerConstraints[.trailing] = NSLayoutConstraint(item: cv, attribute: .trailing, relatedBy: .equal,
+                                                                 toItem: videoViewContainer!, attribute: .trailing, multiplier: 1,
+                                                                 constant: sidebarVideoInsets[.trailing] ?? 0)
     } else {
       let docked = Preference.bool(for: .dockedControlBarAndTitlebar)
       videoContainerConstraints[.top] = videoViewContainer.topAnchor
@@ -894,6 +929,44 @@ class MainWindowController: PlayerWindowController {
     for (attr, value) in constraints {
       videoContainerConstraints[attr]?.constant = value
     }
+  }
+
+  /// Constraint reserving a docked sidebar's width on the video container's edge.
+  /// Returns nil for the legacy layout, where the video already tracks the sidebar views.
+  func sidebarVideoInsetConstraint(for side: SidebarController.Side) -> NSLayoutConstraint? {
+    guard Preference.bool(for: .edgeToEdgeVideo) else { return nil }
+    return videoContainerConstraints[side == .leading ? .leading : .trailing]
+  }
+
+  /// Stores the inset so it survives a rebuild of the video container constraints.
+  func recordSidebarVideoInset(_ width: CGFloat, for side: SidebarController.Side) {
+    sidebarVideoInsets[side] = width
+  }
+
+  /// A docked sidebar widens the window without changing its height, so the window aspect ratio has
+  /// to keep the video's ratio plus the width reserved for the sidebar; otherwise the video area
+  /// would also grow vertically.
+  ///
+  /// Note that the ratio must stay non-zero: setting `aspectRatio` to zero while IINA keeps
+  /// rebuilding the window frame makes AppKit trap inside
+  /// `-[NSWindow _adjustNeedsDisplayRegionForNewFrame:]` as soon as the user drags a window corner.
+  func lockWindowAspectRatioForSidebar(dockedFrame frame: NSRect) {
+    guard let window, frame.width.isFinite, frame.height.isFinite,
+          frame.width > 0, frame.height > 0 else { return }
+    let videoSize = player.videoSizeForDisplay
+    guard videoSize.0 > 0, videoSize.1 > 0 else {
+      window.aspectRatio = frame.size
+      return
+    }
+    let videoAspect = NSSize(width: CGFloat(videoSize.0), height: CGFloat(videoSize.1))
+    window.aspectRatio = windowAspectRatio(includingSidebarsFor: videoAspect, height: frame.height)
+  }
+
+  /// Restores the video's aspect ratio once every sidebar has been hidden.
+  func restoreWindowAspectRatioAfterSidebar() {
+    let videoSize = player.videoSizeForDisplay
+    guard videoSize.0 > 0, videoSize.1 > 0 else { return }
+    setWindowAspectRatio(NSSize(width: videoSize.0, height: videoSize.1))
   }
 
   @objc func removeVideoViewBlackBars() {
@@ -1001,7 +1074,7 @@ class MainWindowController: PlayerWindowController {
       oscFloatingView.oscTopView.addView(oscVolumeView, in: .leading)
       oscFloatingView.oscTopView.addView(oscToolbarView, in: .trailing)
       oscFloatingView.oscTopView.addView(oscPlayControlView, in: .center)
-      oscFloatingView.oscTopView.setVisibilityPriority(.detachOnlyIfNecessary, for: oscVolumeView)
+      oscFloatingView.oscTopView.setVisibilityPriority(.notVisible, for: oscVolumeView)
       oscFloatingView.oscTopView.setVisibilityPriority(.detachOnlyIfNecessary, for: oscToolbarView)
       oscFloatingView.oscTopView.setClippingResistancePriority(.defaultLow, for: .horizontal)
       oscFloatingView.oscBottomView.addSubview(oscSliderView)
@@ -1019,7 +1092,7 @@ class MainWindowController: PlayerWindowController {
       oscTopMainView.addView(oscSliderView, in: .leading)
       oscTopMainView.setClippingResistancePriority(.defaultLow, for: .horizontal)
       oscTopMainView.setVisibilityPriority(.mustHold, for: oscSliderView)
-      oscTopMainView.setVisibilityPriority(.detachEarly, for: oscVolumeView)
+      oscTopMainView.setVisibilityPriority(.notVisible, for: oscVolumeView)
       oscTopMainView.setVisibilityPriority(.detachEarlier, for: oscToolbarView)
     case .bottom:
       oscBottomView.isHidden = false
@@ -1033,7 +1106,7 @@ class MainWindowController: PlayerWindowController {
       oscBottomMainView.addView(oscSliderView, in: .leading)
       oscBottomMainView.setClippingResistancePriority(.defaultLow, for: .horizontal)
       oscBottomMainView.setVisibilityPriority(.mustHold, for: oscSliderView)
-      oscBottomMainView.setVisibilityPriority(.detachEarly, for: oscVolumeView)
+      oscBottomMainView.setVisibilityPriority(.notVisible, for: oscVolumeView)
       oscBottomMainView.setVisibilityPriority(.detachEarlier, for: oscToolbarView)
     }
 
@@ -1534,7 +1607,7 @@ class MainWindowController: PlayerWindowController {
       view.alphaValue = 1
       view.isHidden = false
     }
-    window?.titlebarAppearsTransparent = false
+    window?.titlebarAppearsTransparent = true
 
     liveText.requestAnalysis()
 
@@ -2321,13 +2394,23 @@ class MainWindowController: PlayerWindowController {
     return Preference.unlockWindowAspectRatio ? window.frame.size : window.aspectRatio
   }
 
+  /// Window aspect ratio matching the video, widened by the width reserved for docked sidebars.
+  private func windowAspectRatio(includingSidebarsFor videoAspect: NSSize, height: CGFloat) -> NSSize {
+    let inset = sidebarVideoInsets.values.reduce(0, +)
+    guard inset > 0, height > 0, videoAspect.width > 0, videoAspect.height > 0 else {
+      return videoAspect
+    }
+    return NSSize(width: videoAspect.width / videoAspect.height * height + inset, height: height)
+  }
+
   private func setWindowAspectRatio(_ aspectRatio: NSSize) {
     guard let window else { return }
     if Preference.unlockWindowAspectRatio {
       window.aspectRatio = .zero
       window.resizeIncrements = .init(width: 1, height: 1)
     } else {
-      window.aspectRatio = aspectRatio
+      window.aspectRatio = windowAspectRatio(includingSidebarsFor: aspectRatio,
+                                             height: max(window.frame.height, 1))
     }
   }
 
@@ -2459,6 +2542,10 @@ class MainWindowController: PlayerWindowController {
     var rect: NSRect
     let needResizeWindow: Bool
 
+    // Switching between entries of the playlist is not the same as opening a new file: the window
+    // must keep its current size instead of having the window sizing rules applied again.
+    let isSwitchingPlaylistEntry = player.info.justStartedFile && !player.info.justOpenedFile
+
     let frame = fsState.priorWindowedFrame ?? window.frame
 
     if player.info.justStartedFile {
@@ -2469,13 +2556,17 @@ class MainWindowController: PlayerWindowController {
       // - Use physical resolution on Retina displays
       // - Direct use of the mpv geometry option
       let resizeTiming = Preference.enum(for: .resizeWindowTiming) as Preference.ResizeWindowTiming
-      switch resizeTiming {
-      case .always:
-        needResizeWindow = true
-      case .onlyWhenOpen:
-        needResizeWindow = player.info.justOpenedFile || shouldApplyInitialWindowSize
-      case .never:
-        needResizeWindow = shouldApplyInitialWindowSize
+      if isSwitchingPlaylistEntry {
+        needResizeWindow = false
+      } else {
+        switch resizeTiming {
+        case .always:
+          needResizeWindow = true
+        case .onlyWhenOpen:
+          needResizeWindow = player.info.justOpenedFile || shouldApplyInitialWindowSize
+        case .never:
+          needResizeWindow = shouldApplyInitialWindowSize
+        }
       }
     } else {
       // video size changed during playback
@@ -2536,6 +2627,10 @@ class MainWindowController: PlayerWindowController {
     } else if shouldApplyInitialWindowSize {
       rect = originalVideoSize.centeredRect(in: screenRect)
       log("Centered original sized window in screen: \(rect)")
+    } else if isSwitchingPlaylistEntry {
+      // Switching entries in the playlist must not change the window size.
+      rect = frame
+      log("Kept window frame when switching playlist entry: \(rect)")
     } else {
       // user is navigating in playlist. remain same window area.
       rect = frame.areaPreservingResized(newWidth: CGFloat(width), height: CGFloat(height))
@@ -2565,7 +2660,19 @@ class MainWindowController: PlayerWindowController {
       fsState.priorWindowedFrame = rect
     } else {
       log("Setting window frame to: \(rect)")
-      if player.disableWindowAnimation || Preference.bool(for: .disableAnimations) || !window.isVisible {
+      let isValidFrame = rect.origin.x.isFinite && rect.origin.y.isFinite
+        && rect.width.isFinite && rect.height.isFinite
+        && rect.width >= AppData.mainWindowMinSize.width
+        && rect.height >= AppData.mainWindowMinSize.height
+      if !isValidFrame {
+        // Handing AppKit an invalid (NaN/zero sized) frame makes it trap while animating the
+        // window, so keep the current frame instead.
+        log("Ignoring invalid window frame: \(rect)")
+      } else if rect == window.frame {
+        // Nothing to do, and re-applying the frame would interrupt the animation AppKit just
+        // started for `animate: true`.
+        log("Window frame already up to date, skipping setFrame")
+      } else if player.disableWindowAnimation || Preference.bool(for: .disableAnimations) || !window.isVisible {
         window.setFrame(rect, display: true, animate: false)
       } else {
         // animated `setFrame` can be inaccurate!
@@ -3050,9 +3157,9 @@ class MainWindowController: PlayerWindowController {
     } else {
       timeLabelYPos = sliderFrame.origin.y + playSlider.frame.height + 5
     }
-    timePreviewView.frame.origin = CGPoint(
-      x: round(sliderFrame.origin.x + sliderFrame.size.width * percentage - timePreviewView.frame.width / 2),
-      y: timeLabelYPos)
+    let previewX = sliderFrame.origin.x + sliderFrame.size.width * CGFloat(percentage)
+      - timePreviewView.frame.width / 2
+    timePreviewView.frame.origin = CGPoint(x: previewX.rounded(), y: timeLabelYPos)
   }
 
 

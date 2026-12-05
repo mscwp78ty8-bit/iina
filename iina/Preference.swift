@@ -1132,7 +1132,7 @@ struct Preference {
     .dockedControlBarAndTitlebar: false,
 
     .sidebarSettingsDisplayAtLeading: false,
-    .sidebarPlaylistDisplayAtLeading: true,
+    .sidebarPlaylistDisplayAtLeading: false,
     .sidebarPluginsDisplayAtLeading: true,
 
     .videoThreads: 0,
