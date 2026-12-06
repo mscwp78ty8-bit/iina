@@ -232,8 +232,19 @@ fileprivate class MPVOptionsEditor: SettingsAccessory.Base, NSTableViewDelegate,
     options = op
   }
 
+  /// Key and value of the row inserted by `addOptionAction`, used to tell an untouched row apart
+  /// from one the user has filled in.
+  private static let placeholderKey = "name"
+  private static let placeholderValue = "value"
+
   private func saveToUserDefaults() {
-    Preference.set(options, for: .userOptions)
+    // A row that still contains one of the placeholders has not been filled in yet. Persisting it
+    // would make mpv fail to set the option on the next launch and pop up an
+    // "extra_option.error" alert.
+    let validOptions = options.filter {
+      $0.count == 2 && $0[0] != Self.placeholderKey && $0[1] != Self.placeholderValue
+    }
+    Preference.set(validOptions, for: .userOptions)
     UserDefaults.standard.synchronize()
   }
 

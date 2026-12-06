@@ -6,10 +6,9 @@ APP="$ROOT/build/Build/Products/Debug/IINA.app"
 INSTALLED="/Applications/IINA.app"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 
-if [ ! -d "$APP" ]; then
-  echo "==> Not built yet, building first ..."
-  "$ROOT/build.sh"
-fi
+# 每次运行都先做增量编译，确保不会把 build/ 里的旧产物当作最新版本安装运行。
+echo "==> Building ..."
+"$ROOT/build.sh"
 
 echo "==> Closing running IINA instances ..."
 pkill -f "IINA.app/Contents/MacOS/IINA" 2>/dev/null || true

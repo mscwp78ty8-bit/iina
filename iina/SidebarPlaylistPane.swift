@@ -54,6 +54,13 @@ class SidebarPlaylistPane: NSView, SidebarPane {
 
   var selectedRows: IndexSet?
 
+  /// A request to scroll the playing entry into view that could not be carried out because the
+  /// pane had no size at the time, for example while the playlist sidebar is closed. It is retried
+  /// from `layout()` once the pane has been laid out.
+  private var pendingScrollToPlayingEntry = false
+  /// Whether the pending request must center the playing entry even if it is already visible.
+  private var pendingScrollToPlayingEntryIsForced = false
+
   init(player: PlayerCore) {
     self.player = player
     super.init(frame: .zero)
@@ -182,6 +189,7 @@ class SidebarPlaylistPane: NSView, SidebarPane {
     }
 
     updateTable()
+    scrollPlayingEntryToCenterIfNeeded()
   }
 
   private func update() {
@@ -196,14 +204,37 @@ class SidebarPlaylistPane: NSView, SidebarPane {
     tableView.reloadData()
   }
 
-  /// Scrolls the playing entry to the middle of the visible list.
+  override func layout() {
+    super.layout()
+    guard pendingScrollToPlayingEntry, scrollView.contentView.bounds.height > 0 else { return }
+    let force = pendingScrollToPlayingEntryIsForced
+    pendingScrollToPlayingEntry = false
+    pendingScrollToPlayingEntryIsForced = false
+    scrollPlayingEntryToCenter(force: force)
+  }
+
+  /// Scrolls the playing entry into the visible list.
   ///
-  /// This only happens when playback was moved by a navigation command such as the keyboard
-  /// shortcuts for the previous and next entry. Switching entries by clicking the list leaves the
-  /// list where the user put it.
+  /// A navigation command such as the keyboard shortcuts for the previous and next entry always
+  /// centers the playing entry. Otherwise the list is only scrolled when the playing entry is not
+  /// visible at all, which is the case when the pane is created after playback has already started
+  /// (opening a file from the welcome or history window) and the entry sits outside the visible
+  /// part of a long playlist. Switching entries by clicking the list leaves the list where the
+  /// user put it.
   private func scrollPlayingEntryToCenterIfNeeded() {
-    guard player.shouldScrollPlaylistToPlayingEntry else { return }
+    let force = player.shouldScrollPlaylistToPlayingEntry
     player.shouldScrollPlaylistToPlayingEntry = false
+    scrollPlayingEntryToCenter(force: force)
+  }
+
+  private func scrollPlayingEntryToCenter(force: Bool) {
+    // The pane has no size while the playlist sidebar is closed, so the request is remembered and
+    // retried from `layout()` once the pane is laid out.
+    guard scrollView.contentView.bounds.height > 0 else {
+      pendingScrollToPlayingEntry = true
+      pendingScrollToPlayingEntryIsForced = pendingScrollToPlayingEntryIsForced || force
+      return
+    }
 
     // Wait until the table has laid out the rows produced by the reload above.
     DispatchQueue.main.async { [weak self] in
@@ -211,9 +242,17 @@ class SidebarPlaylistPane: NSView, SidebarPane {
       let row = self.player.info.$playlist.withLock { playlist in
         playlist.firstIndex(where: { $0.isPlaying })
       }
-      guard let row else { return }
+      guard let row, row < self.tableView.numberOfRows else { return }
+      guard force || !self.isRowVisible(row) else { return }
       self.scrollToCenter(row: row)
     }
+  }
+
+  /// Whether the given row is inside the visible part of the list.
+  private func isRowVisible(_ row: Int) -> Bool {
+    let visibleRect = scrollView.contentView.bounds
+    guard visibleRect.height > 0 else { return false }
+    return visibleRect.intersects(tableView.rect(ofRow: row))
   }
 
   private func scrollToCenter(row: Int) {
