@@ -19,7 +19,7 @@
 | 版本号 | `MARKETING_VERSION = 1.5.2`，`CURRENT_PROJECT_VERSION = 183` |
 | 实际验证环境 | macOS 15.8.1 (24H32) + Xcode 26.3 + Apple Silicon (arm64) |
 
-> 本目录中的功能改动均为**本地工作区改动**（未提交），与上游 `develop` 分支存在差异，不是官方发布版本。
+> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 `1de5ba29` *优化列表显示*），与上游 `develop` 分支存在差异，不是官方发布版本。
 
 ## 二、编译前的准备
 
@@ -117,6 +117,12 @@ rm -rf build
 | 11 | **播放/暂停按钮视觉统一** | PDF 图标按 16pt 缩放，与控制条其它 SF Symbol 图标大小一致 | `Extensions.swift`、`PlayerWindowController.swift` |
 | 12 | **移除 macOS 27 的 tabs role** | 去掉 `NSSegmentedControl.role = .tabs` 的兼容分支 | `SideBar.swift` |
 | 13 | **新增构建脚本** | `build.sh`、`install.sh`、`run.sh`，一条命令完成构建与安装 | 仓库根目录 |
+| 14 | **播放列表缩略图** | 用 FFmpeg 抽帧生成缩略图：默认定位到视频 10% 处（下限 5 秒，跳过片头），该处若为黑场则改取 50% 处，每次最多扫描 120 帧跳过纯黑帧；跳过封面流与时间轴缩略图流；按 2 倍缩略图宽度解码后居中裁剪为 16:9 填满单元格；内存 `NSCache`（上限 200 张）＋磁盘缓存；串行 utility 队列解码，同一路径的并发请求合并为一次解码，失败路径会被记住避免重复解码 | `FFmpegController.h/.m`、`SidebarPlaylistPane.swift` |
+| 15 | **播放列表行布局放大** | 行高 `60/52` → `80/69`，缩略图 `135×76`（紧凑模式 `116×65`）；文件名 12pt，行高三等分，每行文字在自己的三分之一带内垂直居中，整体左上对齐；时长 9pt 显示在缩略图底部 | `SidebarPlaylistPane.swift` |
+| 16 | **当前播放条目高亮** | 缩略图中央叠加白色向右三角标识；播放行背景绘制半透明 accent 色（alpha 0.16）圆角矩形，与其它条目明显区分；时长浮层底色改为透明，改用文字阴影保证在明亮画面上可读 | `SidebarPlaylistPane.swift` |
+| 17 | **播放列表滚动策略区分** | 点击列表条目切换视频：列表保持原位不滚动；键盘上/下一曲切换：当前播放条目滚动到可视区域中央（`PlayerCore.shouldScrollPlaylistToPlayingEntry` 标记 → `scrollPlayingEntryToCenterIfNeeded()`） | `PlayerCore.swift`、`SidebarPlaylistPane.swift` |
+| 18 | **侧边栏标签栏压缩** | 标签图标 7pt（紧凑 6pt，原 14/13）、标签栏高度 26pt（紧凑 24pt，原 48/52 与 64）、标签文字 9pt（紧凑 8pt）、关闭按钮 18pt（紧凑 14pt，原 36/28），让列表更贴近窗口顶部 | `SideBar.swift` |
+| 19 | **播放列表侧边栏宽度范围** | `widthRange` 由 `150...300` 调整为 `200...360`，配合更大的缩略图列 | `PlaylistViewController.swift` |
 
 ### 4.2 修复的问题
 
@@ -162,11 +168,13 @@ rm -rf build
 | `iina/OSDMessage.swift` | 消息字体 |
 | `iina/TranslucentView.swift` | 新增 `.transparent` 样式 |
 | `iina/OSCBottomView.swift` / `iina/OSCFloatingView.swift` | 控制条背景强制透明 |
-| `iina/PlayerCore.swift` | 切歌前保存播放进度 |
+| `iina/PlayerCore.swift` | 切歌前保存播放进度；`shouldScrollPlaylistToPlayingEntry` 标记（点击切换清除、上/下一曲置位） |
 | `iina/PlayerWindowController.swift` | 播放/暂停图标缩放 |
 | `iina/Extensions.swift` | `NSImage.oscGlyph(_:)` 辅助方法 |
-| `iina/SideBar.swift` | 移除 macOS 27 tabs role |
-| `iina/SidebarPlaylistPane.swift` | 面板小控件 60% 不透明度 |
+| `iina/FFmpegController.h` / `.m` | 新增 `generateThumbnail(forFile:atTime:thumbWidth:)` 单帧抽帧接口（RGBA 缩放、黑帧检测、按目标宽度等比缩放） |
+| `iina/SideBar.swift` | 标签栏高度 / 图标 / 字号压缩、关闭按钮尺寸；移除 macOS 27 tabs role |
+| `iina/SidebarPlaylistPane.swift` | 缩略图列与 `PlaylistThumbnailCellView`、`PlaylistThumbnailProvider`（内存＋磁盘缓存）、`PlaylistRowView` 播放行高亮、行高三等分与字号、播放条目居中滚动、面板小控件 60% 不透明度 |
+| `iina/PlaylistViewController.swift` | `widthRange` 调整为 `200...360` |
 | `iina/Preference.swift` | 播放列表默认右侧 |
 | `iina/Assets.xcassets/Colors/*` | 进度条 / 音量条轨道透明度 |
 | `iina/Assets.xcassets/AppIcon*.appiconset` | 新增图标集 |
@@ -177,7 +185,10 @@ rm -rf build
 
 - **停靠侧边栏时拖拽窗口**：视频区域按黑边居中显示，比例会随窗口高度轻微变化（预留宽度是固定值，属于预期行为）。
 - **全屏状态**：全屏时不启用停靠布局，侧边栏行为与上游一致。
-- **跟随上游更新**：本项目基于上游某个提交，若上游升级 libmpv，需要重新执行 `other/parse_doc.rb` 生成 `MPVOption.swift`、`MPVCommand.swift`、`MPVProperty.swift`；合并上游时冲突主要集中在 `MainWindowController.swift` 与 `SidebarController.swift`。
+- **播放列表缩略图为异步生成**：首次打开长列表时，尚未生成缩略图的条目会先显示灰色占位，随后逐个填充。解码在串行的 utility 队列上完成，不阻塞 UI，但视频数量很多时首屏仍需要一点时间。
+- **缩略图缓存**：磁盘缓存位于 `~/Library/Caches/` 下 IINA 的缩略图缓存目录的 `playlist-v4` 子目录（`Utility.thumbnailCacheURL`）。缓存文件名包含视频大小与修改时间，视频被替换后会重新生成；清理应用缓存即可全部重建。
+- **缩略图取帧位置**：默认取视频 10% 处（至少 5 秒），若该处全为黑场则退回到 50% 处；片头很长或整体极暗的视频可能取到代表性较弱的画面。
+- **跟随上游更新**：本项目基于上游某个提交，若上游升级 libmpv，需要重新执行 `other/parse_doc.rb` 生成 `MPVOption.swift`、`MPVCommand.swift`、`MPVProperty.swift`；合并上游时冲突主要集中在 `MainWindowController.swift`、`SidebarController.swift` 与 `SidebarPlaylistPane.swift`。
 
 ## 六、上游文档与许可证
 
