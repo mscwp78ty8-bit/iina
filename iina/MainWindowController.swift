@@ -120,6 +120,10 @@ class MainWindowController: PlayerWindowController {
   var isVideoLoaded: Bool = false
 
   var shouldApplyInitialWindowSize = true
+  /// The file the window was last sized for, together with the video size used at that time.
+  /// Used to ignore the extra video size reports mpv can emit for the same file while it is opened.
+  private var lastSizedFileURL: URL?
+  private var lastSizedVideoSize: NSSize?
   var isWindowHidden: Bool = false
   var isWindowMiniaturizedDueToPip = false
 
@@ -1551,6 +1555,8 @@ class MainWindowController: PlayerWindowController {
 
   func windowWillClose(_ notification: Notification) {
     shouldApplyInitialWindowSize = true
+    lastSizedFileURL = nil
+    lastSizedVideoSize = nil
     // Close PIP
     if pipStatus == .inPIP {
       exitPIP()
@@ -2625,6 +2631,17 @@ class MainWindowController: PlayerWindowController {
     setWindowAspectRatio(originalVideoSize)
     pip.aspectRatio = originalVideoSize
 
+    // mpv can report the same video with a slightly different size more than once while a file is
+    // being opened (e.g. 1280x720 followed by 1280x719). Such a report is not a real size change,
+    // so the window must not be resized again: doing so would apply the "Resize the window to fit
+    // video size" setting a second time and expand the window to the edge of the screen.
+    if let lastSizedVideoSize, player.info.currentURL == lastSizedFileURL,
+       abs(originalVideoSize.width - lastSizedVideoSize.width) <= 1,
+       abs(originalVideoSize.height - lastSizedVideoSize.height) <= 1 {
+      log("Ignored insignificant video size change: \(originalVideoSize) (last size: \(lastSizedVideoSize))")
+      return
+    }
+
     var rect: NSRect
     let needResizeWindow: Bool
 
@@ -2694,15 +2711,19 @@ class MainWindowController: PlayerWindowController {
       // guard min size
       // must be slightly larger than the min size, or it will crash when the min size is auto saved as window frame size.
       videoSize = videoSize.satisfyMinSizeWithSameAspectRatio(AppData.mainWindowMinSize)
-      if shouldApplyInitialWindowSize {
-        // check if have geometry set (initial window position/size)
-        if let wfg = windowFrameFromGeometry(newSize: videoSize, screen: screen) {
-          rect = wfg
-          log("Adjusted window frame based on geometry option: \(rect)")
-        } else {
-          rect = videoSize.centeredRect(in: screenRect)
-          log("Centered window in screen: \(rect)")
-        }
+      // The configured initial window size/position (mpv's geometry option) takes precedence over
+      // the "Resize the window to fit video size" setting. mpv can report the video size more than
+      // once while a file is opened, so the geometry must be applied for every report during the
+      // open. Otherwise the first report would size the window from the geometry option and a later
+      // report would resize it to the size given by the "Resize the window to fit video size"
+      // setting, making the window expand to fill the screen.
+      if (shouldApplyInitialWindowSize || player.info.justStartedFile),
+         let wfg = windowFrameFromGeometry(newSize: videoSize, screen: screen) {
+        rect = wfg
+        log("Adjusted window frame based on geometry option: \(rect)")
+      } else if shouldApplyInitialWindowSize {
+        rect = videoSize.centeredRect(in: screenRect)
+        log("Centered window in screen: \(rect)")
       } else if player.info.justStartedFile, resizePreference == .fitScreen {
         rect = screenRect.centeredResize(to: videoSize)
         log("Centered window in screen and resized: \(rect)")
@@ -2724,6 +2745,8 @@ class MainWindowController: PlayerWindowController {
     }
 
     shouldApplyInitialWindowSize = false
+    lastSizedFileURL = player.info.currentURL
+    lastSizedVideoSize = originalVideoSize
 
     let rectBefore = rect
     rect = rect.constrain(in: screenRect)
