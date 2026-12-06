@@ -1282,6 +1282,8 @@ class MainWindowController: PlayerWindowController {
   /// takes over its geometry, which overrides the frame set to restore the window.
   private func toggleWindowZoom() {
     guard let window, !fsState.isFullscreen else { return }
+    // Zooming the window is a way to reset the framing of the video, so any crop is removed.
+    clearCroppingVideo()
     let currentFrame = window.frame
     let animate = !Preference.bool(for: .disableAnimations)
 
@@ -1631,6 +1633,9 @@ class MainWindowController: PlayerWindowController {
     interactiveMode.exit()
 
     liveText.clearAnalysis()
+
+    // The crop is relative to a windowed frame, so it has to be removed before going full screen.
+    clearCroppingVideo()
 
     // Set the appearance to match the theme so the titlebar matches the theme
     let iinaTheme = Preference.enum(for: .themeMaterial) as Preference.Theme
@@ -2092,6 +2097,18 @@ class MainWindowController: PlayerWindowController {
     if !window.inLiveResize {
       liveText.clearAnalysis()
     }
+    if !isCroppingVideo, window.inLiveResize, NSEvent.modifierFlags.contains(.control) {
+      // The delegate may be asked for a size before the live resize starts. The crop has to be
+      // prepared here, otherwise the video aspect ratio would still resize the opposite border.
+      beginCroppingVideo()
+    }
+    if isCroppingVideo {
+      // The picture is pinned in place by the crop, so the dragged border has to be able to move
+      // independently of the other one. Enforcing the video aspect ratio here would resize the
+      // other border as well, so only the minimum window size is kept.
+      return NSSize(width: max(frameSize.width, AppData.mainWindowMinSize.width),
+                    height: max(frameSize.height, AppData.mainWindowMinSize.height))
+    }
     if frameSize.height <= AppData.mainWindowMinSize.height || frameSize.width <= AppData.mainWindowMinSize.width {
       return currentWindowAspectRatio.grow(toSize: AppData.mainWindowMinSize)
     }
@@ -2100,7 +2117,7 @@ class MainWindowController: PlayerWindowController {
 
   func windowDidResize(_ notification: Notification) {
     guard loaded, let window else { return }
-    if !window.inLiveResize {
+    if !window.inLiveResize && !cropDragging {
       liveText.requestAnalysis()
     }
 
@@ -2109,12 +2126,34 @@ class MainWindowController: PlayerWindowController {
       oscFloatingView.updatePosition()
     }
 
+    if isCroppingVideo {
+      if window.inLiveResize || cropDragging {
+        // The picture stays in place on the screen while the window moves over it, so the picture
+        // has to be moved against the movement of the window's origin. Pulling the left border
+        // inwards moves the origin to the right and hides the left part of the picture.
+        if let previousFrame = cropPreviousFrame {
+          cropOffsetLeft -= window.frame.minX - previousFrame.minX
+          cropOffsetBottom -= window.frame.minY - previousFrame.minY
+        }
+        cropPreviousFrame = window.frame
+      }
+      applyCroppingToVideo()
+    }
+
     player.events.emit(.windowResized, data: window.frame)
   }
 
   func windowWillStartLiveResize(_ notification: Notification) {
     videoView.videoLayer.inLiveResize = true
     liveText.clearAnalysis()
+
+    // Holding Control while dragging a window border crops the picture instead of scaling it.
+    // Once a crop exists, a drag without Control keeps working on it, so that pulling the border
+    // back out gradually reveals the hidden part of the picture again.
+    let controlDown = NSEvent.modifierFlags.contains(.control)
+    if controlDown || isCroppingVideo {
+      beginCroppingVideo()
+    }
   }
 
   // resize framebuffer in videoView after resizing.
@@ -2128,6 +2167,16 @@ class MainWindowController: PlayerWindowController {
       updateWindowParametersForMPV()
     }
     liveText.requestAnalysis()
+
+    cropPreviousFrame = nil
+    if isCroppingVideo {
+      // The crop is kept after the drag so the picture stays pinned where the user left it. Pulling
+      // any border back out later reveals the hidden part of the picture again.
+      applyCroppingToVideo()
+      finishCroppingVideoIfNeeded()
+    } else {
+      restoreAspectRatioAfterCropping()
+    }
   }
 
   func windowDidChangeBackingProperties(_ notification: Notification) {
@@ -2503,6 +2552,324 @@ class MainWindowController: PlayerWindowController {
     }
   }
 
+  // MARK: - UI: Cropping the video with a Control + border drag
+
+  /// Width of the picture in points while a Control + border drag keeps it pinned in place. When
+  /// this is `nil` the picture scales together with the window, which is the normal behavior.
+  private var cropLockedWidth: CGFloat?
+  /// Offset of the pinned picture from the left and bottom edge of the video area. Keeping them
+  /// constant while the window is resized keeps the picture in place on the screen.
+  private var cropOffsetLeft: CGFloat = 0
+  private var cropOffsetBottom: CGFloat = 0
+  /// Factor by which mpv enlarges the picture beyond the size that fits the video area, caused by
+  /// the zoom and panscan settings. The crop keeps it unchanged so the pinned picture keeps the
+  /// size it is displayed at.
+  private var cropZoomFactor: CGFloat = 1
+  /// Window frame of the previous resize step. The movement of the window's origin tells how the
+  /// picture has to be moved to stay in place.
+  private var cropPreviousFrame: NSRect?
+  /// Difference between the window frame and the video container. It does not change while the
+  /// window is resized, so the container size can be derived from the window frame.
+  private var cropViewInset: NSSize = .zero
+  /// `true` when the window's aspect ratio was unlocked by this crop.
+  private var cropUnlockedAspectRatio = false
+  /// `true` while a border drag started by Control is moving the window borders.
+  private var cropDragging = false
+  /// Borders of the window that a crop drag moves.
+  private struct CropBorderEdges: OptionSet {
+    let rawValue: Int
+    static let left = CropBorderEdges(rawValue: 1 << 0)
+    static let right = CropBorderEdges(rawValue: 1 << 1)
+    static let top = CropBorderEdges(rawValue: 1 << 2)
+    static let bottom = CropBorderEdges(rawValue: 1 << 3)
+  }
+  /// mpv display settings replaced by the crop, restored when the crop is removed.
+  private var cropSavedMPVSettings: (alignX: Double, alignY: Double, scaleX: Double, scaleY: Double,
+                                    panX: Double, panY: Double, recenter: Bool)?
+
+  /// `true` when the video is cropped by a Control + border drag.
+  var isCroppingVideo: Bool {
+    cropLockedWidth != nil
+  }
+
+  /// Starts a border drag that crops the video when the user Control + clicks on a window border.
+  ///
+  /// Control turns a click into a right click, which would pop up the context menu, so the drag is
+  /// handled here instead of letting AppKit resize the window: the dragged border follows the
+  /// pointer while the picture stays in place and is only masked by the window.
+  ///
+  /// - Returns: `true` if the event started a crop drag and must not be handled any further.
+  func startControlCropDrag(for event: NSEvent) -> Bool {
+    guard loaded, let window, !fsState.isFullscreen, !interactiveMode.isActive,
+          window.styleMask.contains(.resizable), !window.styleMask.contains(.borderless),
+          event.modifierFlags.contains(.control),
+          event.type == .leftMouseDown || event.type == .rightMouseDown,
+          event.clickCount <= 1, let edges = borderEdges(at: event.locationInWindow)
+    else { return false }
+    beginCroppingVideo()
+    guard isCroppingVideo else { return false }
+    log("Control + click on window border starts cropping the video")
+    dragCropBorder(edges: edges)
+    return true
+  }
+
+  /// Borders of the window the given point in window coordinates is on. Only the edges count,
+  /// corners are excluded because they would resize two sides at once.
+  private func borderEdges(at point: NSPoint) -> CropBorderEdges? {
+    guard let window else { return nil }
+    let size = window.frame.size
+    let margin: CGFloat = 8
+    var edges: CropBorderEdges = []
+    if point.x <= margin { edges.insert(.left) }
+    if point.x >= size.width - margin { edges.insert(.right) }
+    if point.y <= margin { edges.insert(.bottom) }
+    if point.y >= size.height - margin { edges.insert(.top) }
+    return edges.isEmpty ? nil : edges
+  }
+
+  /// Moves the dragged borders of the window until the mouse button is released. The other borders
+  /// stay in place, which is what a plain border drag does as well.
+  private func dragCropBorder(edges: CropBorderEdges) {
+    guard let window else { return }
+    let startFrame = window.frame
+    let startMouse = NSEvent.mouseLocation
+    let minSize = AppData.mainWindowMinSize
+    cropDragging = true
+    videoView.videoLayer.inLiveResize = true
+    liveText.clearAnalysis()
+
+    let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .rightMouseDragged,
+                                       .leftMouseUp, .rightMouseUp]
+    while let event = NSApp.nextEvent(matching: mask, until: .distantFuture,
+                                      inMode: .eventTracking, dequeue: true) {
+      if event.type == .leftMouseUp || event.type == .rightMouseUp { break }
+      let mouse = NSEvent.mouseLocation
+      let dx = mouse.x - startMouse.x
+      let dy = mouse.y - startMouse.y
+      var frame = startFrame
+      if edges.contains(.left) {
+        frame.origin.x = min(startFrame.minX + dx, startFrame.maxX - minSize.width)
+        frame.size.width = startFrame.maxX - frame.origin.x
+      } else if edges.contains(.right) {
+        frame.size.width = max(startFrame.width + dx, minSize.width)
+      }
+      if edges.contains(.bottom) {
+        frame.origin.y = min(startFrame.minY + dy, startFrame.maxY - minSize.height)
+        frame.size.height = startFrame.maxY - frame.origin.y
+      } else if edges.contains(.top) {
+        frame.size.height = max(startFrame.height + dy, minSize.height)
+      }
+      window.setFrame(frame, display: true)
+    }
+
+    cropDragging = false
+    cropPreviousFrame = nil
+    videoView.videoLayer.inLiveResize = false
+    if player.info.state.active {
+      updateWindowParametersForMPV()
+    }
+    liveText.requestAnalysis()
+    applyCroppingToVideo()
+    finishCroppingVideoIfNeeded()
+  }
+
+  /// Prepares a live resize of the window to crop the video. The size the picture has at that
+  /// moment becomes the reference size that is kept while the border is dragged inwards.
+  private func beginCroppingVideo() {
+    guard loaded, let window, !fsState.isFullscreen, player.info.state.active,
+          let videoAspect = videoDisplayAspect else { return }
+    let viewSize = videoViewContainer.frame.size
+    guard viewSize.width > 1, viewSize.height > 1 else { return }
+
+    cropViewInset = NSSize(width: window.frame.width - viewSize.width,
+                           height: window.frame.height - viewSize.height)
+    cropPreviousFrame = window.frame
+
+    if cropLockedWidth == nil {
+      // The picture starts out at the size and position it is displayed at, so pulling a border
+      // inwards keeps it in place and only hides a part of the picture.
+      let fit = fittedVideoSize(in: viewSize, aspect: videoAspect)
+      cropLockedWidth = fit.width
+      cropOffsetLeft = (viewSize.width - fit.width) / 2
+      cropOffsetBottom = (viewSize.height - fit.height) / 2
+      cropZoomFactor = 1
+      pinPictureAtDisplayedRect(in: viewSize, fit: fit)
+      cropSavedMPVSettings = (player.mpv.getDouble(MPVOption.Video.videoAlignX),
+                              player.mpv.getDouble(MPVOption.Video.videoAlignY),
+                              player.mpv.getDouble(MPVOption.Video.videoScaleX),
+                              player.mpv.getDouble(MPVOption.Video.videoScaleY),
+                              player.mpv.getDouble(MPVOption.Video.videoPanX),
+                              player.mpv.getDouble(MPVOption.Video.videoPanY),
+                              player.mpv.getFlag(MPVOption.Video.videoRecenter))
+    }
+    unlockAspectRatioForCropping()
+    applyCroppingToVideo()
+  }
+
+  /// Pins the picture at the reference size and hides the part of it that does not fit into the
+  /// window any more.
+  ///
+  /// While the window is large enough the picture keeps scaling with it, which is the normal
+  /// behavior. Once the window gets smaller than the picture, the picture stops being scaled down
+  /// and is only masked by the window, which turns the window into a viewfinder over the picture.
+  private func applyCroppingToVideo() {
+    guard let videoAspect = videoDisplayAspect, player.info.state.active,
+          let lockedWidth = cropLockedWidth else { return }
+    let viewSize = estimatedVideoViewSize
+    guard viewSize.width > 1, viewSize.height > 1 else { return }
+    let fit = fittedVideoSize(in: viewSize, aspect: videoAspect)
+    // Size the picture has when mpv scales it on its own, which includes the zoom settings.
+    let naturalWidth = fit.width * cropZoomFactor
+
+    if naturalWidth > lockedWidth + 0.5 {
+      // The window is large enough to show the whole picture again, so the picture follows the
+      // window like it does without a crop and is centered in it.
+      cropLockedWidth = naturalWidth
+      cropOffsetLeft = (viewSize.width - naturalWidth) / 2
+      cropOffsetBottom = (viewSize.height - naturalWidth / videoAspect) / 2
+    }
+
+    let pictureWidth = cropLockedWidth!
+    let pictureHeight = pictureWidth / videoAspect
+    // Scale relative to the size mpv would use on its own, so the picture is only scaled when it
+    // has to be kept at a size other than the one mpv would choose. Both directions use the same
+    // factor to keep the aspect ratio.
+    let scale = naturalWidth > 0.5 ? pictureWidth / naturalWidth : 1
+
+    // mpv places the picture in the window with `align`: -1 puts the start of the picture at the
+    // start of the window, 1 puts its end there, and 0 centers the free space around it. The offset
+    // of the picture maps linearly onto the free space, which covers both hiding a part of a
+    // picture that is larger than the window and moving it inside a window that is larger than it.
+    // The alignment cannot move the picture out of the window, so the part of the offset that goes
+    // beyond the window is added as a pan, which shifts the picture out of the window.
+    //
+    // The offsets are measured from the left and bottom edge of the video area, but mpv measures
+    // from the top, so the vertical values are negated.
+    let freeX = viewSize.width - pictureWidth
+    let freeY = viewSize.height - pictureHeight
+    let (alignX, panX) = alignmentAndPan(offset: cropOffsetLeft, freeSpace: freeX, pictureSize: pictureWidth)
+    let (alignY, panY) = alignmentAndPan(offset: cropOffsetBottom, freeSpace: freeY, pictureSize: pictureHeight)
+
+    player.mpv.setDouble(MPVOption.Video.videoScaleX, Double(scale), level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoScaleY, Double(scale), level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoAlignX, Double(alignX), level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoAlignY, Double(-alignY), level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoPanX, Double(panX), level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoPanY, Double(-panY), level: .verbose)
+    // Recentering would pull the picture back to the center of an axis that has room for it, which
+    // would move the part of the picture that is kept in place.
+    player.mpv.setFlag(MPVOption.Video.videoRecenter, false, level: .verbose)
+    // mpv may reset the alignment on the next frame, so the picture is redrawn from this state.
+    videoView.videoLayer.update(force: true)
+  }
+
+  /// Removes the crop and lets the picture scale with the window again.
+  private func clearCroppingVideo() {
+    guard isCroppingVideo else { return }
+    log("Clearing video crop")
+    cropLockedWidth = nil
+    cropOffsetLeft = 0
+    cropOffsetBottom = 0
+    cropZoomFactor = 1
+    cropPreviousFrame = nil
+    cropViewInset = .zero
+    if player.info.state.active {
+      let saved = cropSavedMPVSettings ?? (alignX: 0, alignY: 0, scaleX: 1, scaleY: 1,
+                                           panX: 0, panY: 0, recenter: false)
+      player.mpv.setDouble(MPVOption.Video.videoScaleX, saved.scaleX, level: .verbose)
+      player.mpv.setDouble(MPVOption.Video.videoScaleY, saved.scaleY, level: .verbose)
+      player.mpv.setDouble(MPVOption.Video.videoAlignX, saved.alignX, level: .verbose)
+      player.mpv.setDouble(MPVOption.Video.videoAlignY, saved.alignY, level: .verbose)
+      player.mpv.setDouble(MPVOption.Video.videoPanX, saved.panX, level: .verbose)
+      player.mpv.setDouble(MPVOption.Video.videoPanY, saved.panY, level: .verbose)
+      player.mpv.setFlag(MPVOption.Video.videoRecenter, saved.recenter, level: .verbose)
+      videoView.videoLayer.update(force: true)
+    }
+    cropSavedMPVSettings = nil
+    restoreAspectRatioAfterCropping()
+  }
+
+  /// Removes the crop once the window is large enough to show the whole picture again, so that the
+  /// picture goes back to scaling with the window instead of staying pinned.
+  private func finishCroppingVideoIfNeeded() {
+    guard let lockedWidth = cropLockedWidth, let videoAspect = videoDisplayAspect else { return }
+    let viewSize = estimatedVideoViewSize
+    guard viewSize.width > 1, viewSize.height > 1 else { return }
+    if fittedVideoSize(in: viewSize, aspect: videoAspect).width * cropZoomFactor >= lockedWidth - 0.5 {
+      log("Window shows the whole picture again, removing the crop")
+      clearCroppingVideo()
+    }
+  }
+
+  /// Alignment and pan values placing the picture at the given offset from the start of the window,
+  /// where the free space is the part of the window the picture does not cover. mpv maps -1 to the
+  /// start of the window, 0 to the center and 1 to the end of it, so the offset maps linearly onto
+  /// that range. A negative free space means the picture is larger than the window and part of it
+  /// is hidden on the opposite side. The alignment is limited to the window, so an offset going
+  /// beyond it is moved out of the window with a pan, measured relative to the picture size.
+  private func alignmentAndPan(offset: CGFloat, freeSpace: CGFloat, pictureSize: CGFloat)
+      -> (align: CGFloat, pan: CGFloat) {
+    guard pictureSize > 0.5 else { return (0, 0) }
+    let inside = min(max(offset, min(0, freeSpace)), max(0, freeSpace))
+    let align = abs(freeSpace) > 0.5 ? min(max(2 * inside / freeSpace - 1, -1), 1) : 0
+    return (align, (offset - inside) / pictureSize)
+  }
+
+  /// Uses the rectangle mpv reports for the displayed picture to pin it at the size and position it
+  /// has at this moment. mpv can display the picture larger than the size that fits the video area
+  /// when it is zoomed or panned, and the reported rectangle covers that, so the picture does not
+  /// jump when the crop starts. Falls back to the fitted size when the rectangle is not available.
+  private func pinPictureAtDisplayedRect(in viewSize: NSSize, fit: NSSize) {
+    let osdWidth = player.mpv.getInt(MPVProperty.osdDimensionsW)
+    let osdHeight = player.mpv.getInt(MPVProperty.osdDimensionsH)
+    guard osdWidth > 0, osdHeight > 0, fit.width > 1 else { return }
+    let scaleX = viewSize.width / CGFloat(osdWidth)
+    let scaleY = viewSize.height / CGFloat(osdHeight)
+    let pictureWidth = CGFloat(osdWidth - player.mpv.getInt(MPVProperty.osdDimensionsMl)
+                               - player.mpv.getInt(MPVProperty.osdDimensionsMr)) * scaleX
+    guard pictureWidth > 1 else { return }
+    cropLockedWidth = pictureWidth
+    cropZoomFactor = pictureWidth / fit.width
+    cropOffsetLeft = CGFloat(player.mpv.getInt(MPVProperty.osdDimensionsMl)) * scaleX
+    cropOffsetBottom = CGFloat(player.mpv.getInt(MPVProperty.osdDimensionsMb)) * scaleY
+  }
+
+  /// Aspect ratio of the video as it is displayed, accounting for rotation.
+  private var videoDisplayAspect: CGFloat? {
+    let (width, height) = player.videoSizeForDisplay
+    guard width > 0, height > 0 else { return nil }
+    return CGFloat(width) / CGFloat(height)
+  }
+
+  /// Largest size with the given aspect ratio that fits in the given size.
+  private func fittedVideoSize(in size: NSSize, aspect: CGFloat) -> NSSize {
+    guard aspect > 0, aspect.isFinite else { return .zero }
+    let width = min(size.width, size.height * aspect)
+    return NSSize(width: width, height: width / aspect)
+  }
+
+  /// Size of the area the video is drawn into, derived from the window frame. The video container
+  /// is laid out with the new size only after the resize, so its current size cannot be used.
+  private var estimatedVideoViewSize: NSSize {
+    guard let window else { return .zero }
+    return NSSize(width: window.frame.width - cropViewInset.width,
+                  height: window.frame.height - cropViewInset.height)
+  }
+
+  private func unlockAspectRatioForCropping() {
+    guard let window, window.aspectRatio != .zero else { return }
+    log("Unlocking window aspect ratio for cropping")
+    cropUnlockedAspectRatio = true
+    window.aspectRatio = .zero
+  }
+
+  private func restoreAspectRatioAfterCropping() {
+    guard cropUnlockedAspectRatio, !isCroppingVideo else { return }
+    cropUnlockedAspectRatio = false
+    guard let videoAspect = videoDisplayAspect else { return }
+    setWindowAspectRatio(NSSize(width: videoAspect * 1000, height: 1000))
+  }
+
   /// Calculate the window frame from a parsed struct of mpv's `geometry` option.
   func windowFrameFromGeometry(newSize: NSSize? = nil, screen: NSScreen? = nil) -> NSRect? {
     guard let geometry = cachedGeometry ?? player.getGeometry(),
@@ -2638,6 +3005,9 @@ class MainWindowController: PlayerWindowController {
       log("Ignored insignificant video size change: \(originalVideoSize) (last size: \(lastSizedVideoSize))")
       return
     }
+
+    // A new video or a change of the video resolution invalidates the crop.
+    clearCroppingVideo()
 
     var rect: NSRect
     let needResizeWindow: Bool

@@ -13,6 +13,13 @@ class MainWindow: CommonWindow {
   private var swallowedTitlebarDoubleClick = false
 
   override func sendEvent(_ event: NSEvent) {
+    // Control turns a click on a window border into a right click, which would show the context
+    // menu. The drag is taken over here, so the window is resized and the video is cropped rather
+    // than scaled.
+    if let controller = windowController as? MainWindowController,
+       controller.startControlCropDrag(for: event) {
+      return
+    }
     // The title bar is a plain view, so AppKit never sees the double click that is supposed to
     // zoom the window. Handle it here, before the event is dispatched to the views.
     //

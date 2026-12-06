@@ -19,7 +19,7 @@
 | 版本号 | `MARKETING_VERSION = 1.5.2`，`CURRENT_PROJECT_VERSION = 183` |
 | 实际验证环境 | macOS 15.8.1 (24H32) + Xcode 26.3 + Apple Silicon (arm64) |
 
-> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *feat: 进度条预览重排：时间标签移到进度条下方*），与上游 `develop` 分支存在差异，不是官方发布版本。
+> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *feat: Control + 边框拖拽裁剪视频*），与上游 `develop` 分支存在差异，不是官方发布版本。
 
 ## 二、编译前的准备
 
@@ -126,6 +126,7 @@ rm -rf build
 | 18 | **侧边栏标签栏压缩** | 标签图标 7pt（紧凑 6pt，原 14/13）、标签栏高度 26pt（紧凑 24pt，原 48/52 与 64）、标签文字 9pt（紧凑 8pt）、关闭按钮 18pt（紧凑 14pt，原 36/28），让列表更贴近窗口顶部 | `SideBar.swift` |
 | 19 | **播放列表侧边栏宽度范围** | `widthRange` 由 `150...300` 调整为 `200...360`，配合更大的缩略图列 | `PlaylistViewController.swift` |
 | 20 | **进度条预览重排** | 拖动进度条时的时间标签从进度条**上方**改到**下方**显示（底部控制栏场景居中于控制栏底边留白，空间不足时回退到上方），背景改为纯透明、内边距归零（高度 22 → 14）；缩略图与进度条的间距由原来的 32pt（时间标签 22pt + 上下各 5pt）两次减半到 8pt，缩略图定位改用进度条 `bounds` 而非 `frame`；缩略图落到进度条下方时紧贴时间标签 2pt | `TimePreviewView.swift`、`MainWindowController.swift` |
+| 21 | **Control + 边框拖拽裁剪视频** | 按住 Control 拖动窗口四条边框时画面不再被拉伸：被拖的那条边向内移动、遮住画面的一部分，其它三条边原地不动；向内最多拉到最小窗口尺寸；松开 Control 后裁剪状态保持，之后（无论是否再按 Control）向外拉边框会逐步露出被遮住的画面，画面完整后自动结束裁剪。切换视频、进入全屏、双击标题栏缩放时自动清除裁剪 | `MainWindow.swift`、`MainWindowController.swift` |
 
 ### 4.2 修复的问题
 
@@ -200,14 +201,59 @@ rm -rf build
 
    已在真实进程中打开 720p / 1080p 视频回归：窗口按设定尺寸打开后不再被撑到屏幕边缘，日志中出现 `Ignored insignificant video size change` 而不再出现第二次 `Resized window`。
 
-### 4.3 改动文件清单
+### 4.3 视频裁剪（Control + 边框拖拽）
+
+#### 需求
+
+常规拖动窗口边框时，画面会跟着窗口一起缩放（窗口锁定视频宽高比）。这里新增一种「取景器」式交互：按住 Control 拖动任意一条边框，画面尺寸与位置都不变，窗口只是遮住画面的一部分。
+
+| 操作 | 期望行为 |
+| --- | --- |
+| Control + 向内拖动某条边框 | 被拖的那条边向内移动并遮住画面；画面本身不缩放、不位移，其它三条边与画面均保持不动 |
+| 继续向内拖 | 直到窗口达到最小尺寸（`AppData.mainWindowMinSize`，285×120）为止，画面始终不再缩小 |
+| 向外拖（是否按 Control 都一样） | 与普通单边拖拽完全一致：被拖的边向外移动，逐步露出之前被遮住的画面 |
+| 画面重新完整显示 | 自动结束裁剪，恢复「画面随窗口缩放」的常规行为 |
+| 松开 Control / 松开鼠标 | 裁剪状态保持，之后随时可以向外拉恢复 |
+
+#### 实现细节
+
+1. 裁剪状态（`MainWindowController`）：
+   - `cropLockedWidth`：裁剪期间画面锁定的宽度，`nil` 表示未裁剪；
+   - `cropOffsetLeft` / `cropOffsetBottom`：画面相对视频区域左/下边的偏移，保持不变即可让画面在屏幕上原地不动；
+   - `cropZoomFactor`：mpv 因 zoom / panscan 把画面放大到「适配尺寸」之上的倍数；
+   - `cropViewInset`：窗口 frame 与视频容器的差（标题栏 + 控制栏预留）。`windowDidResize` 里视频容器还没重新布局，只能用 `window.frame - cropViewInset` 估算新尺寸；
+   - `cropSavedMPVSettings`：裁剪前 mpv 的 align / scale / pan / recenter 原值，用于结束裁剪时还原。
+2. 事件拦截：`MainWindow.sendEvent` 先交给 `startControlCropDrag(for:)`，命中 Control + 边框按下后由 `dragCropBorder(edges:)` 自己驱动拖拽——用 `NSApp.nextEvent(matching:inMode:.eventTracking,dequeue:)` 消费拖动/松开事件，逐帧 `window.setFrame`，只移动被拖的那条边，对边固定，并夹在最小窗口尺寸内。
+3. 锁定基准：`beginCroppingVideo()` 中由 `pinPictureAtDisplayedRect(in:fit:)` 读取 mpv 的 `osd-dimensions/w|h|ml|mr|mt|mb`（mpv 实际绘制画面时使用的矩形，已包含 zoom / panscan 的影响），换算到窗口坐标系下的画面宽度与偏移作为锁定基准；同时解锁窗口宽高比（`window.aspectRatio = .zero`），否则拖一条边会带着对边一起动。
+4. 逐帧应用（`applyCroppingToVideo()`）：
+   - `scale = 锁定宽度 / (适配宽度 × cropZoomFactor)`，X/Y 使用同一系数，保证画面不被拉伸；
+   - `alignmentAndPan(offset:freeSpace:pictureSize:)` 把偏移映射成 mpv 的 `video-align-x/y`（-1 = 画面起点贴窗口起点，0 = 居中，1 = 画面终点贴窗口起点）；
+   - 超出窗口范围的偏移（画面远大于窗口、或画面被拖到窗口外）改用 `video-pan-x/y` 表达，因为 align 本身无法把画面移出窗口；
+   - 垂直方向取反（AppKit 自下而上，mpv 自上而下）；
+   - 关闭 `video-recenter`，否则 mpv 会把有富余空间的那个轴重新居中，破坏「画面不动」；
+   - 设置完成后 `videoView.videoLayer.update(force: true)` 强制同步重绘一帧。
+5. 窗口回调：`windowDidResize` 用窗口原点位移反推 `cropOffsetLeft/Bottom`；`windowWillResize` 在裁剪状态下只保证最小尺寸、不再强制视频宽高比；`windowDidEndLiveResize` 结束时调用 `finishCroppingVideoIfNeeded()`，窗口已能显示整幅画面就清除裁剪。
+6. 自动清除：`clearCroppingVideo()` 在切换视频（`handleVideoSizeChange`）、进入全屏（`windowWillEnterFullScreen`）、双击标题栏缩放（`toggleWindowZoom`）时调用，还原保存的 mpv 参数与窗口宽高比。
+
+#### 难点
+
+1. **Control + 点击会被提前转成右键事件**。只把事件改写成左键再交给 `NSThemeFrame` 的话，右键菜单与「松开鼠标后窗口继续跟着指针走」都可能出现，所以改为完全自己驱动拖拽循环（`dragCropBorder`）。
+2. **mpv 对齐参数的真实语义**。`video-align-x/y` 是 -1~1 的线性映射（-1 把画面起点对齐窗口起点，1 把画面终点对齐窗口起点），不是「富余空间按比例分配」；且 align 无法把画面移出窗口，画面悬停在窗口外必须叠加 `video-pan-x/y`。这些结论对照 mpv 源码 `video/out/aspect.c` 中的 `src_dst_split_scaling` 确认。
+3. **坐标系翻转**。AppKit 原点在左下、mpv 原点在左上，垂直方向的 align / pan 都要取反，否则上下拖拽方向会相反。
+4. **`video-recenter` 干扰**。窗口尺寸变化时 mpv 会自动居中画面，裁剪期间必须临时关闭并在结束时还原原值。
+5. **窗口宽高比约束**。IINA 窗口设置了 `aspectRatio`，拖一条边会联动对边；裁剪期间必须置零，结束后再按视频宽高比恢复。
+6. **画面尺寸基准**。只用「按窗口算出的适配尺寸」作基准时，若用户先缩放（`Alt + =`）过画面再裁剪，画面会跳一下；改用 `osd-dimensions` 得到的真实矩形作基准后，裁剪开始瞬间的 scale 恰好是 1，画面完全不动。
+7. **resize 期间容器尺寸滞后**。`windowDidResize` 里 `videoViewContainer.frame` 还是旧值，因此用 `window.frame - cropViewInset` 估算新尺寸。
+8. **拖拽期间的重绘抖动**。沿用 live resize 的机制（`videoLayer.inLiveResize = true` 让 OpenGL 层异步绘制），并在写入 mpv 参数后 `update(force: true)` 同步重绘，避免画面滞后或闪烁。
+
+### 4.4 改动文件清单
 
 | 文件 | 改动内容 |
 | --- | --- |
 | `iina/SidebarController.swift` | 停靠布局（`DockingLayout` / `dockingLayout` / `undockedFrame`）、窗口扩展与回收、宽度拖拽、移除点空白隐藏 |
-| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换（应用层自维护 frame 状态，避开 `NSWindow.zoom(_:)` 的系统平铺注册）、`windowWillUseStandardFrame`、重复视频尺寸报告过滤与 geometry 优先、进度条预览（时间标签下方定位、缩略图间距减半） |
+| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换（应用层自维护 frame 状态，避开 `NSWindow.zoom(_:)` 的系统平铺注册）、`windowWillUseStandardFrame`、重复视频尺寸报告过滤与 geometry 优先、进度条预览（时间标签下方定位、缩略图间距减半）；新增 Control + 边框拖拽裁剪（`startControlCropDrag` / `dragCropBorder`、`pinPictureAtDisplayedRect` 画面锁定基准、align/pan 换算、裁剪状态保存与自动清除） |
 | `iina/TimePreviewView.swift` | 时间标签改为透明背景（`.transparent`）、内边距归零，使其能放进进度条下方的窄空间 |
-| `iina/MainWindow.swift` | 事件分发前拦截标题栏双击，并吞掉配套的 `leftMouseUp`，避免 `NSThemeFrame` 向窗口管理器注册平铺 |
+| `iina/MainWindow.swift` | 事件分发前拦截标题栏双击，并吞掉配套的 `leftMouseUp`，避免 `NSThemeFrame` 向窗口管理器注册平铺；Control + 边框按下时交给 `startControlCropDrag` 接管为裁剪拖拽，不弹出右键菜单 |
 | `iina/Titlebar.swift` | 标题字体常量、隐藏文件图标、透明背景 |
 | `iina/OSDView.swift` | OSD 字体与内边距、透明样式 |
 | `iina/OSDMessage.swift` | 消息字体 |
@@ -235,6 +281,9 @@ rm -rf build
 - **播放列表缩略图为异步生成**：首次打开长列表时，尚未生成缩略图的条目会先显示灰色占位，随后逐个填充。解码在串行的 utility 队列上完成，不阻塞 UI，但视频数量很多时首屏仍需要一点时间。
 - **缩略图缓存**：磁盘缓存位于 `~/Library/Caches/` 下 IINA 的缩略图缓存目录的 `playlist-v4` 子目录（`Utility.thumbnailCacheURL`）。缓存文件名包含视频大小与修改时间，视频被替换后会重新生成；清理应用缓存即可全部重建。
 - **缩略图取帧位置**：默认取视频 10% 处（至少 5 秒），若该处全为黑场则退回到 50% 处；片头很长或整体极暗的视频可能取到代表性较弱的画面。
+- **视频裁剪只影响显示**：裁剪通过 `video-scale` / `video-align` / `video-pan` 实现，不修改视频文件，也不写入设置；切换视频、进入全屏、双击标题栏缩放时自动清除，画面恢复原样。
+- **裁剪期间窗口比例自由**：裁剪状态下窗口宽高比约束被解除，可以拖成任意比例；清除裁剪后重新锁定为视频宽高比。
+- **Control + 边框拖拽由应用层接管**：不经过 AppKit 的 live resize，因此不会触发系统的贴边 / 分屏吸附，也无法用这种方式拖动窗口本身（只能拖边框）；四角仍按 AppKit 默认的双向缩放，不参与裁剪。
 - **跟随上游更新**：本项目基于上游某个提交，若上游升级 libmpv，需要重新执行 `other/parse_doc.rb` 生成 `MPVOption.swift`、`MPVCommand.swift`、`MPVProperty.swift`；合并上游时冲突主要集中在 `MainWindowController.swift`、`SidebarController.swift` 与 `SidebarPlaylistPane.swift`。
 
 ## 六、上游文档与许可证
