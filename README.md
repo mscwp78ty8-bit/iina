@@ -165,12 +165,25 @@ rm -rf build
 
    修复：`saveToUserDefaults()` 在落盘前过滤掉仍含有占位内容（键为 `name` 或值为 `value`）的行，占位行只有被真正填写后才会被应用；同时清理了本机 UserDefaults 中已残留的占位配置。
 
+6. **双击标题栏无法在「当前窗口」与「最大化」之间切换**
+
+   双击标题栏原先依赖 AppKit 内置的标题栏双击缩放（受系统「双击窗口标题栏」偏好控制），而 IINA 窗口强制了视频宽高比（`NSWindow.aspectRatio`）。AppKit 计算的标准 frame 不考虑该约束，窗口实际落点与标准 frame 不一致，于是第二次双击时 AppKit 认为窗口还没有缩放，只播放系统提示音，无法还原成原来的大小。
+
+   修复：
+
+   - `MainWindow.sendEvent(_:)` 在事件分发前拦截标题栏双击，交给 `MainWindowController.handleTitlebarDoubleClick(_:)` 处理，并按系统偏好分别执行「最小化 / 不处理 / 缩放」；
+   - `toggleWindowZoom()` 自行记录「当前 frame」与「按视频宽高比撑满屏幕的 frame」，在两者之间切换，不再依赖 AppKit 的标准 frame；
+   - 实现 `windowWillUseStandardFrame(_:defaultFrame:)`，让绿色缩放按钮等系统缩放路径也使用按比例的最大化尺寸。
+
+   双击判定会排除标题栏上的按钮以及左上角红黄绿三个窗口按钮；标题文字区域与标题栏空白区域均按标题栏处理。标题栏拖动、视频区域双击全屏等原有行为不受影响。
+
 ### 4.3 改动文件清单
 
 | 文件 | 改动内容 |
 | --- | --- |
 | `iina/SidebarController.swift` | 停靠布局（`DockingLayout` / `dockingLayout` / `undockedFrame`）、窗口扩展与回收、宽度拖拽、移除点空白隐藏 |
-| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸 |
+| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换、`windowWillUseStandardFrame` |
+| `iina/MainWindow.swift` | 事件分发前拦截标题栏双击 |
 | `iina/Titlebar.swift` | 标题字体常量、隐藏文件图标、透明背景 |
 | `iina/OSDView.swift` | OSD 字体与内边距、透明样式 |
 | `iina/OSDMessage.swift` | 消息字体 |
@@ -178,7 +191,7 @@ rm -rf build
 | `iina/OSCBottomView.swift` / `iina/OSCFloatingView.swift` | 控制条背景强制透明 |
 | `iina/PlayerCore.swift` | 切歌前保存播放进度；`shouldScrollPlaylistToPlayingEntry` 标记（点击切换清除、上/下一曲置位） |
 | `iina/PlayerWindowController.swift` | 播放/暂停图标缩放 |
-| `iina/Extensions.swift` | `NSImage.oscGlyph(_:)` 辅助方法 |
+| `iina/Extensions.swift` | `NSImage.oscGlyph(_:)` 辅助方法；`NSRect.isNearlyEqual(to:tolerance:)` |
 | `iina/FFmpegController.h` / `.m` | 新增 `generateThumbnail(forFile:atTime:thumbWidth:)` 单帧抽帧接口（RGBA 缩放、黑帧检测、按目标宽度等比缩放） |
 | `iina/SideBar.swift` | 标签栏高度 / 图标 / 字号压缩、关闭按钮尺寸；移除 macOS 27 tabs role |
 | `iina/SidebarPlaylistPane.swift` | 缩略图列与 `PlaylistThumbnailCellView`、`PlaylistThumbnailProvider`（内存＋磁盘缓存）、`PlaylistRowView` 播放行高亮、行高三等分与字号、播放条目居中滚动、面板小控件 60% 不透明度 |

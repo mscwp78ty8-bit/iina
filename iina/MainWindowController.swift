@@ -111,6 +111,9 @@ class MainWindowController: PlayerWindowController {
   var mousePosRelatedToWindow: CGPoint?
   var isDragging: Bool = false
 
+  /// Frames remembered when the window was zoomed by double clicking the title bar.
+  private var titlebarZoomState: (restore: NSRect, zoomed: NSRect)?
+
   lazy var liveText = LiveTextController(mainWindow: self)
   lazy var interactiveMode = InteractiveModeController(mainWindow: self)
   var pipStatus = PIPStatus.notInPIP
@@ -1027,6 +1030,9 @@ class MainWindowController: PlayerWindowController {
       highlight(.plugins, sidebars.isShowing(.plugins))
       highlight(.playlist, sidebars.isShowing(.playlist))
       fadeableViews.update()
+      // Docking a sidebar changes the window geometry, so a remembered title bar zoom frame is
+      // no longer a valid size to restore to.
+      titlebarZoomState = nil
     default:
       break
     }
@@ -1227,18 +1233,67 @@ class MainWindowController: PlayerWindowController {
     } else if sidebars.handleMouseUp(event) {
       // sidebar handled it (resize finish or click-outside-to-dismiss)
     } else {
-      if event.clickCount == 2 && event.inAnyOf([titleBarView]) {
-        let userDefault = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
-        if userDefault == "Minimize" {
-          window?.performMiniaturize(nil)
-        } else if userDefault == "Maximize" {
-          window?.performZoom(nil)
-        }
-        return
-      }
-
       super.mouseUp(with: event)
     }
+  }
+
+  /// Handles a double click on the title bar.
+  ///
+  /// - Returns: `true` if the event was handled and must not be delivered any further.
+  func handleTitlebarDoubleClick(_ event: NSEvent) -> Bool {
+    guard loaded, let window, !fsState.isFullscreen else { return false }
+    guard let hitView = window.contentView?.hitTest(event.locationInWindow) else { return false }
+    // The click must land on the title bar itself, not on one of the buttons it contains.
+    var view: NSView? = hitView
+    while let current = view, current !== titleBarView {
+      if current is NSButton { return false }
+      view = current.superview
+    }
+    guard view === titleBarView else { return false }
+    // The standard window buttons (close, minimize, zoom) are not part of the content view but
+    // they are drawn on top of it.
+    for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+      if let button = window.standardWindowButton(type),
+         button.convert(button.bounds, to: nil).contains(event.locationInWindow) {
+        return false
+      }
+    }
+    switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+    case "Minimize":
+      window.performMiniaturize(nil)
+    case "None":
+      break
+    default:
+      toggleWindowZoom()
+    }
+    return true
+  }
+
+  /// Toggles the window between the current size and a maximized size that keeps the video's
+  /// aspect ratio. The frames are managed here instead of relying on `NSWindow.performZoom(_:)`
+  /// because AppKit's standard frame is not compatible with the window's aspect ratio constraint,
+  /// which made a second double click on the title bar unable to restore the previous frame.
+  private func toggleWindowZoom() {
+    guard let window, !fsState.isFullscreen, let zoomedFrame = zoomedWindowFrame(for: window) else { return }
+    let currentFrame = window.frame
+    let animate = !Preference.bool(for: .disableAnimations)
+
+    if let state = titlebarZoomState, state.zoomed.isNearlyEqual(to: currentFrame) {
+      titlebarZoomState = nil
+      log("Restoring window frame from title bar zoom: \(state.restore)")
+      window.setFrame(state.restore, display: true, animate: animate)
+      updateWindowParametersForMPV(withFrame: state.restore)
+      return
+    }
+    if zoomedFrame.isNearlyEqual(to: currentFrame) {
+      // Already at the maximized size and nothing was remembered, so there is nothing to restore.
+      return
+    }
+
+    titlebarZoomState = (currentFrame, zoomedFrame)
+    log("Zooming window frame to: \(zoomedFrame)")
+    window.setFrame(zoomedFrame, display: true, animate: animate)
+    updateWindowParametersForMPV(withFrame: zoomedFrame)
   }
 
   override func otherMouseDown(with event: NSEvent) {
@@ -1990,6 +2045,37 @@ class MainWindowController: PlayerWindowController {
   }
 
   // MARK: - Window delegate: Size
+
+  /// Returns an aspect ratio preserving standard frame for zooming.
+  ///
+  /// The frame provided by AppKit ignores the window's `aspectRatio` and the width reserved for
+  /// docked sidebars, so the window would never actually reach it. AppKit would then consider the
+  /// window as "not zoomed" every time, and a second double-click on the title bar could not
+  /// restore the previous frame.
+  func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+    guard loaded, !fsState.isFullscreen else { return newFrame }
+    return zoomedWindowFrame(for: window) ?? newFrame
+  }
+
+  /// The largest frame the window can have while keeping the video area's aspect ratio.
+  private func zoomedWindowFrame(for window: NSWindow) -> NSRect? {
+    let screenFrame = (window.screen ?? NSScreen.main!).visibleFrame
+    if Preference.unlockWindowAspectRatio {
+      return screenFrame
+    }
+    let frame = window.frame
+    // The window aspect ratio is "video aspect ratio widened by the docked sidebars", see
+    // `windowAspectRatio(includingSidebarsFor:height:)`, so the inset has to be removed before
+    // scaling the window up, otherwise the video area would end up wider than its aspect ratio.
+    let inset = sidebarVideoInsets.values.reduce(0, +)
+    guard frame.height > 0 else { return nil }
+    let ratio = (frame.width - inset) / frame.height
+    guard ratio > 0, ratio.isFinite else { return nil }
+    let height = min(screenFrame.height, (screenFrame.width - inset) / ratio)
+    guard height > 0, height.isFinite else { return nil }
+    let size = NSSize(width: ratio * height + inset, height: height)
+    return size.centeredRect(in: screenFrame).constrain(in: screenFrame)
+  }
 
   func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
     guard loaded, let window else { return frameSize }

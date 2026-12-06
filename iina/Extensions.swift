@@ -286,6 +286,17 @@ extension NSRect {
     )
   }
 
+  /// Compares two rectangles, ignoring differences that are smaller than `tolerance`.
+  ///
+  /// Window frames can be adjusted by a fraction of a point by the window server, so an exact
+  /// comparison is not reliable when checking whether a window still has a given frame.
+  func isNearlyEqual(to other: NSRect, tolerance: CGFloat = 1) -> Bool {
+    return abs(origin.x - other.origin.x) <= tolerance
+      && abs(origin.y - other.origin.y) <= tolerance
+      && abs(size.width - other.size.width) <= tolerance
+      && abs(size.height - other.size.height) <= tolerance
+  }
+
   func constrain(in biggerRect: NSRect) -> NSRect {
     // new size
     var newSize = size

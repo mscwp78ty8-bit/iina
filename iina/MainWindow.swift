@@ -11,6 +11,17 @@ import Cocoa
 class MainWindow: CommonWindow {
   var forceKeyAndMain = false
 
+  override func sendEvent(_ event: NSEvent) {
+    // The title bar is a plain view, so AppKit never sees the double click that is supposed to
+    // zoom the window. Handle it here, before the event is dispatched to the views.
+    if event.type == .leftMouseDown, event.clickCount == 2,
+       let controller = windowController as? MainWindowController,
+       controller.handleTitlebarDoubleClick(event) {
+      return
+    }
+    super.sendEvent(event)
+  }
+
   override func keyDown(with event: NSEvent) {
     if menu?.performKeyEquivalent(with: event) == true {
       return
