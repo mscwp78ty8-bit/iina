@@ -19,7 +19,7 @@
 | 版本号 | `MARKETING_VERSION = 1.5.2`，`CURRENT_PROJECT_VERSION = 183` |
 | 实际验证环境 | macOS 15.8.1 (24H32) + Xcode 26.3 + Apple Silicon (arm64) |
 
-> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *fix: 双击标题栏缩放被窗口管理器平铺覆盖*），与上游 `develop` 分支存在差异，不是官方发布版本。
+> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *feat: 进度条预览重排：时间标签移到进度条下方*），与上游 `develop` 分支存在差异，不是官方发布版本。
 
 ## 二、编译前的准备
 
@@ -125,6 +125,7 @@ rm -rf build
 | 17 | **播放列表滚动策略区分** | 点击列表条目切换视频：列表保持原位不滚动；键盘上/下一曲切换：当前播放条目滚动到可视区域中央（`PlayerCore.shouldScrollPlaylistToPlayingEntry` 标记 → `scrollPlayingEntryToCenterIfNeeded()`）；打开播放列表侧边栏时，若当前播放条目不在可视区域（例如从欢迎窗口/历史记录继续播放长列表中的条目）则自动滚入并居中，侧边栏尚未布局时请求会挂起并在 `layout()` 中重试 | `PlayerCore.swift`、`SidebarPlaylistPane.swift` |
 | 18 | **侧边栏标签栏压缩** | 标签图标 7pt（紧凑 6pt，原 14/13）、标签栏高度 26pt（紧凑 24pt，原 48/52 与 64）、标签文字 9pt（紧凑 8pt）、关闭按钮 18pt（紧凑 14pt，原 36/28），让列表更贴近窗口顶部 | `SideBar.swift` |
 | 19 | **播放列表侧边栏宽度范围** | `widthRange` 由 `150...300` 调整为 `200...360`，配合更大的缩略图列 | `PlaylistViewController.swift` |
+| 20 | **进度条预览重排** | 拖动进度条时的时间标签从进度条**上方**改到**下方**显示（底部控制栏场景居中于控制栏底边留白，空间不足时回退到上方），背景改为纯透明、内边距归零（高度 22 → 14）；缩略图与进度条的间距由原来的 32pt（时间标签 22pt + 上下各 5pt）两次减半到 8pt，缩略图定位改用进度条 `bounds` 而非 `frame`；缩略图落到进度条下方时紧贴时间标签 2pt | `TimePreviewView.swift`、`MainWindowController.swift` |
 
 ### 4.2 修复的问题
 
@@ -188,12 +189,24 @@ rm -rf build
 
    已用模拟拖拽 + 双击的自动化脚本回归：窗口位于屏幕中间、边缘、左上角时，双击标题栏均可在初始窗口与最大化之间稳定来回切换，1.5 秒后复查 frame 无变化，系统日志中不再出现 IINA 的 `Add Tiled` 记录。
 
+7. **打开视频后窗口自动撑满屏幕边缘**
+
+   mpv 在打开文件期间会对同一个视频报告多次尺寸（例如先 `1280x720`、随后 `1280x719`）。`handleVideoSizeChange` 每次都会重新执行「调整窗口以适应视频大小」的规则，于是第二次报告把已经按设定尺寸/初始位置摆好的窗口再撑到屏幕边缘；同时「调整窗口以适应视频大小 = 适应屏幕」分支还会调用 `centeredResize(to:)` 直接放大到屏幕尺寸。
+
+   修复：
+
+   - 新增 `lastSizedFileURL` / `lastSizedVideoSize`，同一文件且宽高与上次相差 ≤ 1pt 的重复尺寸报告直接忽略（`Ignored insignificant video size change`），窗口关闭时清空记录；
+   - mpv `geometry` 指定的初始窗口尺寸/位置优先于「调整窗口以适应视频大小」：打开期间的每一次尺寸报告都重新套用 geometry，避免第一次按 geometry 定位、后续报告又按「适应屏幕」规则放大。
+
+   已在真实进程中打开 720p / 1080p 视频回归：窗口按设定尺寸打开后不再被撑到屏幕边缘，日志中出现 `Ignored insignificant video size change` 而不再出现第二次 `Resized window`。
+
 ### 4.3 改动文件清单
 
 | 文件 | 改动内容 |
 | --- | --- |
 | `iina/SidebarController.swift` | 停靠布局（`DockingLayout` / `dockingLayout` / `undockedFrame`）、窗口扩展与回收、宽度拖拽、移除点空白隐藏 |
-| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换（应用层自维护 frame 状态，避开 `NSWindow.zoom(_:)` 的系统平铺注册）、`windowWillUseStandardFrame` |
+| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换（应用层自维护 frame 状态，避开 `NSWindow.zoom(_:)` 的系统平铺注册）、`windowWillUseStandardFrame`、重复视频尺寸报告过滤与 geometry 优先、进度条预览（时间标签下方定位、缩略图间距减半） |
+| `iina/TimePreviewView.swift` | 时间标签改为透明背景（`.transparent`）、内边距归零，使其能放进进度条下方的窄空间 |
 | `iina/MainWindow.swift` | 事件分发前拦截标题栏双击，并吞掉配套的 `leftMouseUp`，避免 `NSThemeFrame` 向窗口管理器注册平铺 |
 | `iina/Titlebar.swift` | 标题字体常量、隐藏文件图标、透明背景 |
 | `iina/OSDView.swift` | OSD 字体与内边距、透明样式 |
@@ -218,6 +231,7 @@ rm -rf build
 
 - **停靠侧边栏时拖拽窗口**：视频区域按黑边居中显示，比例会随窗口高度轻微变化（预留宽度是固定值，属于预期行为）。
 - **全屏状态**：全屏时不启用停靠布局，侧边栏行为与上游一致。
+- **时间标签位置**：底部控制栏（`oscPosition = 底部`）时，进度条下方可用空间只有控制栏的底边留白（默认 16pt），时间标签在其中居中，因此距窗口底边很近；当章节标题让标签变成两行、或紧凑 UI 的留白更小时，标签会自动回到进度条上方，避免被窗口底边裁切。
 - **播放列表缩略图为异步生成**：首次打开长列表时，尚未生成缩略图的条目会先显示灰色占位，随后逐个填充。解码在串行的 utility 队列上完成，不阻塞 UI，但视频数量很多时首屏仍需要一点时间。
 - **缩略图缓存**：磁盘缓存位于 `~/Library/Caches/` 下 IINA 的缩略图缓存目录的 `playlist-v4` 子目录（`Utility.thumbnailCacheURL`）。缓存文件名包含视频大小与修改时间，视频被替换后会重新生成；清理应用缓存即可全部重建。
 - **缩略图取帧位置**：默认取视频 10% 处（至少 5 秒），若该处全为黑场则退回到 50% 处；片头很长或整体极暗的视频可能取到代表性较弱的画面。

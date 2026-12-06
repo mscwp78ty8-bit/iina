@@ -19,7 +19,11 @@ class TimePreviewView: TranslucentView {
     textField.usesSingleLineMode = false
     textField.alignment = .center
 
-    super.init(liquidGlassCornerRadius: 16, vevCornerRadius: 8, padding: (4, 4))
+    super.init(liquidGlassCornerRadius: 16, vevCornerRadius: 8, padding: (0, 0))
+
+    // The time preview is displayed below the progress bar, where a translucent background would
+    // cover the control bar and make the layout look crowded, so it is drawn without a background.
+    style = .transparent
 
     let container = NSView()
     container.addSubview(textField)

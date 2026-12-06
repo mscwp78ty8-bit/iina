@@ -366,7 +366,7 @@ class MainWindowController: PlayerWindowController {
     case PK.compactUI.rawValue:
       setWindowToolbar()
     case PK.useLiquidGlassOSD.rawValue:
-      [timePreviewView, additionalInfoView, bufferIndicatorView].forEach {
+      [additionalInfoView, bufferIndicatorView].forEach {
         $0?.setStyle(Preference.liquidGlass(.osd) ? .liquidGlass : .visualEffect)
       }
       osdView.setStyle(.transparent, force: true)
@@ -649,7 +649,7 @@ class MainWindowController: PlayerWindowController {
     bufferIndicatorView.center()
     bufferIndicatorView.update()
 
-    [timePreviewView, additionalInfoView, bufferIndicatorView].forEach {
+    [additionalInfoView, bufferIndicatorView].forEach {
       $0?.setStyle(Preference.liquidGlass(.osd) ? .liquidGlass : .visualEffect)
     }
     osdView.setStyle(.transparent, force: true)
@@ -2457,20 +2457,17 @@ class MainWindowController: PlayerWindowController {
 
   /// Determine if the thumbnail preview can be shown above the progress bar in the on screen controller..
   ///
-  /// Normally the OSC's thumbnail preview is shown above the time preview. This is the preferred location. However the
+  /// Normally the OSC's thumbnail preview is shown above the progress bar. This is the preferred location. However the
   /// thumbnail preview extends beyond the frame of the OSC. If the OSC is near the top of the window this could result
   /// in the thumbnail extending outside of the window resulting in clipping. This method checks if there is room for the
   /// thumbnail to fully fit in the window. Otherwise the thumbnail must be displayed below the OSC's progress bar.
-  /// - Parameters:
-  ///   - timePreviewYPos: The y-coordinate of the time preview `TextField`.
-  ///   - thumbnailHeight: The height of the thumbnail.
-  /// - Returns: `true` if the thumbnail can be shown above the slider, `false` otherwise.
-  private func canShowThumbnailAbove(timePreviewYPos: Double, thumbnailHeight: Double) -> Bool {
+  /// - Parameter topOfThumbnail: The y-coordinate of the top of the thumbnail when shown above the progress bar.
+  /// - Returns: `true` if the thumbnail can be shown above the progress bar, `false` otherwise.
+  private func canShowThumbnailAbove(topOfThumbnail: Double) -> Bool {
     guard oscPosition != .bottom else { return true }
     guard oscPosition != .top else { return false }
     // The layout preference for the on screen controller is set to the default floating layout.
     // Must insure the top of the thumbnail would be below the top of the window.
-    let topOfThumbnail = timePreviewYPos + timePreviewView.frame.height + thumbnailHeight
     // Normally the height of the usable area of the window can be obtained from the content
     // layout. But when the legacy full screen preference is enabled the layout height may be
     // larger than the content view if the display contains a camera housing. Use the lower of
@@ -3208,6 +3205,18 @@ class MainWindowController: PlayerWindowController {
 
   // MARK: - Time Preveiew & Thumbnail
 
+  /// Gap between the time preview and the progress bar.
+  private static let timePreviewGap: CGFloat = 5
+
+  /// Distance between the thumbnail preview and the progress bar. The time preview used to be displayed
+  /// above the progress bar, between the progress bar and the thumbnail, so the thumbnail was kept
+  /// `timePreviewHeight + 2 * timePreviewGap` (32 points) away from the progress bar. The time preview is
+  /// now displayed below the progress bar, so that distance is halved twice to 8 points.
+  private static let thumbnailGap: CGFloat = 8
+
+  /// Gap between the thumbnail preview and the time preview when both are displayed below the progress bar.
+  private static let thumbnailBelowGap: CGFloat = 2
+
   /** Display time label when mouse over slider */
   private func updateTimePreviewAndThumbnail(_ posInWindow: NSPoint) {
     guard let duration = player.info.videoDuration else {
@@ -3222,7 +3231,7 @@ class MainWindowController: PlayerWindowController {
     timePreviewView.isHidden = false
     let previewTime = duration * percentage
     updateTimePreview(percentage)
-    let sliderFrameInWindow = playSlider.convert(playSlider.frame, to: nil)
+    let sliderFrameInWindow = playSlider.convert(playSlider.bounds, to: nil)
 
     if player.info.thumbnailsReady, let image = player.info.getThumbnail(forSecond: previewTime.second)?.image {
       thumbnailPeekView.imageView.image = image.rotate(rotation)
@@ -3236,11 +3245,11 @@ class MainWindowController: PlayerWindowController {
 
       let width = CGFloat(UserDefaults.standard.integer(forKey: "thumbnailWidth"))
       let height = round(width / displayAspectRatio)
-      let showAbove = canShowThumbnailAbove(timePreviewYPos: timePreviewView.frame.origin.y, thumbnailHeight: height)
+      let showAbove = canShowThumbnailAbove(topOfThumbnail: sliderFrameInWindow.maxY + Self.thumbnailGap + height)
       let yPos = if showAbove {
-        max(sliderFrameInWindow.maxY, timePreviewView.frame.maxY) + 5
+        sliderFrameInWindow.maxY + Self.thumbnailGap
       } else {
-        min(sliderFrameInWindow.minY, timePreviewView.frame.minY) - height - 5
+        min(sliderFrameInWindow.minY, timePreviewView.frame.minY) - height - Self.thumbnailBelowGap
       }
       thumbnailPeekView.frame.size = NSSize(width: width, height: height)
       thumbnailPeekView.frame.origin = NSPoint(x: round(posInWindow.x - thumbnailPeekView.frame.width / 2), y: yPos)
@@ -3260,11 +3269,24 @@ class MainWindowController: PlayerWindowController {
     timePreviewView.textField.stringValue = chapterTitle + time.stringRepresentation
 
     let sliderFrame = playSlider.convert(playSlider.bounds, to: nil)
+    let labelHeight = timePreviewView.bounds.height
+
+    // The time preview is displayed below the progress bar. When the control bar is docked at the
+    // bottom of the window, the only space below the progress bar is the padding of the control bar,
+    // so the label is centered in that space and falls back to the position above the progress bar
+    // when it does not fit there (e.g. a chapter title makes the label taller, or the compact UI
+    // leaves less padding). Otherwise the whole video area below the progress bar is available.
     let timeLabelYPos: CGFloat
-    if oscPosition == .top {
-      timeLabelYPos = sliderFrame.origin.y - timePreviewView.bounds.height - 5
+    if oscPosition == .bottom, let barFrame = currentControlBar.map({ $0.convert($0.bounds, to: nil) }) {
+      let spaceBelow = sliderFrame.minY - barFrame.minY
+      if labelHeight + 2 <= spaceBelow {
+        timeLabelYPos = sliderFrame.minY - (spaceBelow + labelHeight) / 2
+      } else {
+        timeLabelYPos = sliderFrame.maxY + Self.timePreviewGap
+      }
     } else {
-      timeLabelYPos = sliderFrame.origin.y + playSlider.frame.height + 5
+      let posBelow = sliderFrame.minY - labelHeight - Self.timePreviewGap
+      timeLabelYPos = posBelow >= 0 ? posBelow : sliderFrame.maxY + Self.timePreviewGap
     }
     let previewX = sliderFrame.origin.x + sliderFrame.size.width * CGFloat(percentage)
       - timePreviewView.frame.width / 2
