@@ -19,7 +19,7 @@
 | 版本号 | `MARKETING_VERSION = 1.5.2`，`CURRENT_PROJECT_VERSION = 183` |
 | 实际验证环境 | macOS 15.8.1 (24H32) + Xcode 26.3 + Apple Silicon (arm64) |
 
-> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *fix: 播放列表自动滚动与额外 mpv 选项占位行*），与上游 `develop` 分支存在差异，不是官方发布版本。
+> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *fix: 双击标题栏缩放被窗口管理器平铺覆盖*），与上游 `develop` 分支存在差异，不是官方发布版本。
 
 ## 二、编译前的准备
 
@@ -171,19 +171,30 @@ rm -rf build
 
    修复：
 
-   - `MainWindow.sendEvent(_:)` 在事件分发前拦截标题栏双击，交给 `MainWindowController.handleTitlebarDoubleClick(_:)` 处理，并按系统偏好分别执行「最小化 / 不处理 / 缩放」；
+   - `MainWindow.sendEvent(_:)` 在事件分发前拦截标题栏双击，交给 `MainWindowController.handleTitlebarDoubleClick(_:)` 处理，并按系统偏好分别执行「最小化 / 不处理 / 缩放」（系统设置为「缩放」或「填充」时都交给 IINA 自己的按比例最大化逻辑）；
    - `toggleWindowZoom()` 自行记录「当前 frame」与「按视频宽高比撑满屏幕的 frame」，在两者之间切换，不再依赖 AppKit 的标准 frame；
    - 实现 `windowWillUseStandardFrame(_:defaultFrame:)`，让绿色缩放按钮等系统缩放路径也使用按比例的最大化尺寸。
 
    双击判定会排除标题栏上的按钮以及左上角红黄绿三个窗口按钮；标题文字区域与标题栏空白区域均按标题栏处理。标题栏拖动、视频区域双击全屏等原有行为不受影响。
+
+   在此基础上还修复了「窗口拖到屏幕左上角后，第二次双击标题栏先缩小一下、随后又被自动最大化」的问题：
+
+   macOS 15 (Sequoia) 的窗口管理器会把「刚好铺满屏幕」的窗口注册为平铺（tiled / fill）窗口。当系统「桌面与程序坞 → 连按窗口标题栏以」设置为「填充」时（`AppleActionOnDoubleClick = Fill`），`NSThemeFrame` 会在标题栏第二次点击的 `mouseUp` 阶段直接向 WindowManager 发送填充请求（`_resizeFromWindowManagerWithTargetGeometry:`），把应用层刚恢复的 frame 覆盖掉；只有窗口吸附在屏幕边缘、已被纳入平铺管理时才稳定复现。
+
+   修复：
+
+   - `MainWindow.sendEvent(_:)` 除了拦截标题栏双击的 `leftMouseDown`，还用 `swallowedTitlebarDoubleClick` 标记把紧随其后的 `leftMouseUp` 一并吞掉，使 `NSThemeFrame` 没有机会向 WindowManager 注册平铺状态；
+   - `toggleWindowZoom()` 明确不使用 `NSWindow.zoom(_:)`（系统 zoom 会把铺满屏幕的几何注册成平铺窗口），窗口 frame 始终由应用层维护。
+
+   已用模拟拖拽 + 双击的自动化脚本回归：窗口位于屏幕中间、边缘、左上角时，双击标题栏均可在初始窗口与最大化之间稳定来回切换，1.5 秒后复查 frame 无变化，系统日志中不再出现 IINA 的 `Add Tiled` 记录。
 
 ### 4.3 改动文件清单
 
 | 文件 | 改动内容 |
 | --- | --- |
 | `iina/SidebarController.swift` | 停靠布局（`DockingLayout` / `dockingLayout` / `undockedFrame`）、窗口扩展与回收、宽度拖拽、移除点空白隐藏 |
-| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换、`windowWillUseStandardFrame` |
-| `iina/MainWindow.swift` | 事件分发前拦截标题栏双击 |
+| `iina/MainWindowController.swift` | 视频 inset 约束、窗口宽高比、OSD 约束、控制条透明与布局、窗口帧守卫、播放列表切换保持尺寸、标题栏双击缩放切换（应用层自维护 frame 状态，避开 `NSWindow.zoom(_:)` 的系统平铺注册）、`windowWillUseStandardFrame` |
+| `iina/MainWindow.swift` | 事件分发前拦截标题栏双击，并吞掉配套的 `leftMouseUp`，避免 `NSThemeFrame` 向窗口管理器注册平铺 |
 | `iina/Titlebar.swift` | 标题字体常量、隐藏文件图标、透明背景 |
 | `iina/OSDView.swift` | OSD 字体与内边距、透明样式 |
 | `iina/OSDMessage.swift` | 消息字体 |

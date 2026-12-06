@@ -1273,8 +1273,11 @@ class MainWindowController: PlayerWindowController {
   /// aspect ratio. The frames are managed here instead of relying on `NSWindow.performZoom(_:)`
   /// because AppKit's standard frame is not compatible with the window's aspect ratio constraint,
   /// which made a second double click on the title bar unable to restore the previous frame.
+  /// `NSWindow.zoom(_:)` is deliberately avoided as well: when the window is resized to the
+  /// screen's full geometry macOS's window manager registers it as a tiled ("fill") window and
+  /// takes over its geometry, which overrides the frame set to restore the window.
   private func toggleWindowZoom() {
-    guard let window, !fsState.isFullscreen, let zoomedFrame = zoomedWindowFrame(for: window) else { return }
+    guard let window, !fsState.isFullscreen else { return }
     let currentFrame = window.frame
     let animate = !Preference.bool(for: .disableAnimations)
 
@@ -1285,11 +1288,8 @@ class MainWindowController: PlayerWindowController {
       updateWindowParametersForMPV(withFrame: state.restore)
       return
     }
-    if zoomedFrame.isNearlyEqual(to: currentFrame) {
-      // Already at the maximized size and nothing was remembered, so there is nothing to restore.
-      return
-    }
-
+    guard let zoomedFrame = zoomedWindowFrame(for: window),
+          !zoomedFrame.isNearlyEqual(to: currentFrame) else { return }
     titlebarZoomState = (currentFrame, zoomedFrame)
     log("Zooming window frame to: \(zoomedFrame)")
     window.setFrame(zoomedFrame, display: true, animate: animate)

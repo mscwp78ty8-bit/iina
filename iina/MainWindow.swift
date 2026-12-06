@@ -10,13 +10,23 @@ import Cocoa
 
 class MainWindow: CommonWindow {
   var forceKeyAndMain = false
+  private var swallowedTitlebarDoubleClick = false
 
   override func sendEvent(_ event: NSEvent) {
     // The title bar is a plain view, so AppKit never sees the double click that is supposed to
     // zoom the window. Handle it here, before the event is dispatched to the views.
+    //
+    // The matching mouse up must be swallowed as well: `NSThemeFrame` reacts to the second click
+    // in `mouseUp:` and asks the window manager to tile ("fill") the window, which then takes
+    // over the window's geometry and undoes the frame set here.
     if event.type == .leftMouseDown, event.clickCount == 2,
        let controller = windowController as? MainWindowController,
        controller.handleTitlebarDoubleClick(event) {
+      swallowedTitlebarDoubleClick = true
+      return
+    }
+    if event.type == .leftMouseUp, swallowedTitlebarDoubleClick {
+      swallowedTitlebarDoubleClick = false
       return
     }
     super.sendEvent(event)
