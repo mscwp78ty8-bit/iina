@@ -1413,7 +1413,7 @@ class MainWindowController: PlayerWindowController {
     if let state = titlebarZoomState, state.zoomed.isNearlyEqual(to: currentFrame) {
       titlebarZoomState = nil
       log("Restoring window frame from title bar zoom: \(state.restore)")
-      window.setFrame(state.restore, display: true, animate: animate)
+      setFrameAnimated(state.restore, animate: animate)
       updateWindowParametersForMPV(withFrame: state.restore)
       return
     }
@@ -1421,8 +1421,16 @@ class MainWindowController: PlayerWindowController {
           !zoomedFrame.isNearlyEqual(to: currentFrame) else { return }
     titlebarZoomState = (currentFrame, zoomedFrame)
     log("Zooming window frame to: \(zoomedFrame)")
-    window.setFrame(zoomedFrame, display: true, animate: animate)
+    setFrameAnimated(zoomedFrame, animate: animate)
     updateWindowParametersForMPV(withFrame: zoomedFrame)
+  }
+
+  /// Sets the window frame, marking the animation so that it is not mistaken for a border drag.
+  private func setFrameAnimated(_ frame: NSRect, animate: Bool) {
+    guard let window else { return }
+    isAnimatingWindowFrame = true
+    window.setFrame(frame, display: true, animate: animate)
+    isAnimatingWindowFrame = false
   }
 
   override func otherMouseDown(with event: NSEvent) {
@@ -2316,7 +2324,7 @@ class MainWindowController: PlayerWindowController {
     // transitions as well, even though no mouse button is held then. Only a real border drag may be
     // tracked: recording the animation would keep restoring the window origin to the frame the
     // animation started from, which left the window in the wrong place when the animation ended.
-    guard NSEvent.pressedMouseButtons != 0 else { return }
+    guard !isAnimatingWindowFrame, NSEvent.pressedMouseButtons != 0 else { return }
     liveResizeAnchorFrame = window?.frame
     if let window {
       liveResizeEdges = borderEdges(at: window.convertPoint(fromScreen: NSEvent.mouseLocation),
@@ -2758,6 +2766,12 @@ class MainWindowController: PlayerWindowController {
   /// grabbed borders are therefore recorded once, when the drag starts, and used for the whole
   /// drag.
   private var liveResizeEdges: CropBorderEdges?
+  /// `true` while a window frame animation started by IINA itself is running.
+  ///
+  /// AppKit reports a live resize for such an animation, even though the user is not dragging a
+  /// border. A double click on the title bar keeps the mouse button pressed while the zoom
+  /// animation runs, so the mouse button state alone cannot tell the two apart.
+  private var isAnimatingWindowFrame = false
   /// Difference between the window frame and the video container. It does not change while the
   /// window is resized, so the container size can be derived from the window frame.
   private var cropViewInset: NSSize = .zero
