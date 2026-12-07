@@ -19,7 +19,7 @@
 | 版本号 | `MARKETING_VERSION = 1.5.2`，`CURRENT_PROJECT_VERSION = 183` |
 | 实际验证环境 | macOS 15.8.1 (24H32) + Xcode 26.3 + Apple Silicon (arm64) |
 
-> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *feat: 裁剪最小尺寸减半、单边拖拽与侧边栏窗口下限*），与上游 `develop` 分支存在差异，不是官方发布版本。
+> 所有改动提交在本仓库的 `custom-ui` 分支（最新提交 *fix: 区分程序触发的窗口动画与真实边框拖拽，修复标题栏双击缩放后位置偏移*），与上游 `develop` 分支存在差异，不是官方发布版本。
 
 ## 二、编译前的准备
 
@@ -127,7 +127,7 @@ rm -rf build
 | 19 | **播放列表侧边栏宽度范围** | `widthRange` 由 `150...300` 调整为 `200...360`，配合更大的缩略图列 | `PlaylistViewController.swift` |
 | 20 | **进度条预览重排** | 拖动进度条时的时间标签从进度条**上方**改到**下方**显示（底部控制栏场景居中于控制栏底边留白，空间不足时回退到上方），背景改为纯透明、内边距归零（高度 22 → 14）；缩略图与进度条的间距由原来的 32pt（时间标签 22pt + 上下各 5pt）两次减半到 8pt，缩略图定位改用进度条 `bounds` 而非 `frame`；缩略图落到进度条下方时紧贴时间标签 2pt | `TimePreviewView.swift`、`MainWindowController.swift` |
 | 21 | **Control + 边框拖拽裁剪视频** | 按住 Control 拖动窗口四条边框时画面不再被拉伸：被拖的那条边向内移动、遮住画面的一部分，其它三条边原地不动；向内最多拉到普通最小窗口尺寸的一半（约 143×60）；松开 Control 后裁剪状态保持，之后（无论是否再按 Control）向外拉边框会逐步露出被遮住的画面，画面完整后自动结束裁剪。切换视频、进入全屏、双击标题栏缩放时自动清除裁剪 | `MainWindow.swift`、`MainWindowController.swift` |
-| 22 | **普通拖拽只改变被拖方向** | 拖动单条边框时只改变该方向的尺寸，另一方向保持当前值，不再像上游那样联动改变对边；按住 Shift 仍按视频宽高比等比缩放；拖拽开始时记录被抓取的边框与窗口原点，AppKit 挪动窗口原点后由应用层还原，未拖动的边因此保持原位；四角拖拽仍按视频宽高比缩放 | `MainWindowController.swift` |
+| 22 | **普通拖拽只改变被拖方向** | 拖动单条边框时只改变该方向的尺寸，另一方向保持当前值，不再像上游那样联动改变对边；按住 Shift 仍按视频宽高比等比缩放；拖拽开始时记录被抓取的边框与窗口原点，AppKit 挪动窗口原点后由应用层还原，未拖动的边因此保持原位；四角拖拽仍按视频宽高比缩放。程序自己发起的窗口动画（全屏切换、标题栏缩放）不会被误判为拖拽，不参与原点还原 | `MainWindowController.swift` |
 | 23 | **停靠侧边栏时的窗口最小尺寸** | 停靠侧边栏时最小宽度改为「侧边栏宽度 + 202pt」，避免窗口被缩得比侧边栏还窄、把视频区压成一条；收起侧边栏后恢复 285×120。202pt 来自浮动控制栏 required 级最小宽度 200pt 加左右各 1pt 内缩 | `MainWindowController.swift`、`SidebarController.swift` |
 | 24 | **按视频尺寸计算窗口时计入侧边栏宽度** | 打开视频时按视频尺寸算出的窗口 frame 会加上侧边栏预留宽度，并在必要时按视频宽高比缩小以留在屏幕内；`window-scale` 与「缩放到视频大小」同样把侧边栏宽度排除在视频区之外 | `MainWindowController.swift` |
 
@@ -226,6 +226,19 @@ rm -rf build
    裁剪改写的 `video-scale` / `video-align` / `video-pan` 会被 mpv 写进 watch later 文件；同一窗口换片、或重新打开被裁剪过的视频时，这些值会在文件加载阶段被恢复，新画面因此被放大、偏移。
 
    修复：新增 `resetCropForNewFile()`，在 `fileLoaded()` 与 `handleVideoSizeChange` 开头清空裁剪状态，并把 mpv 属性与默认值比较，发现残留就写回默认值（scale = 1、align / pan = 0）；watch later 文件随后只会保存非默认值，被污染的文件打开一次即可自愈。
+
+10. **双击全屏 / 双击标题栏缩放后窗口位置偏移**
+
+   现象：双击视频画面进入全屏时，窗口先被挪到屏幕角落再放大；退出全屏、或双击标题栏还原窗口大小时，尺寸正确但位置跑到了左下角。放大后四周留空白的视频（如 4:3）表现正常，放大后铺满屏幕宽度的视频（如 16:9）必现。
+
+   根因：为「普通拖拽只改变被拖方向」记录拖拽锚点（`liveResizeAnchorFrame`）的 `windowWillStartLiveResize`，也会被 AppKit 为动画版 `setFrame` 触发——全屏切换与标题栏缩放的动画都会发出该通知。原先只用鼠标按键是否按下作判据：全屏动画期间鼠标没按下，本可排除；但双击标题栏时鼠标一直按着，且指针恰好靠近窗口上边缘，`borderEdges` 返回 `.top`，动画于是被当成拖拽，`windowDidResize` 每一帧都把窗口原点钉回动画起点。铺满屏幕宽度的窗口已被窗口管理器纳入平铺管理，应用层设置的原点不会被覆写，还原后便停在左下角。
+
+   修复：
+
+   - 新增 `isAnimatingWindowFrame` 标志，`toggleWindowZoom()` 统一改用 `setFrameAnimated(_:animate:)` 设置 frame（`setFrame(_:display:animate:)` 同步执行，动画期间标志一直有效）；
+   - `windowWillStartLiveResize` 的判据改为 `!isAnimatingWindowFrame && NSEvent.pressedMouseButtons != 0`，程序发起的动画不再记录拖拽锚点，真实边框拖拽不受影响。
+
+   回归：4:3 与 16:9 视频下，双击画面进出全屏、双击标题栏往返缩放（含连续多轮、全屏往返后再缩放）均精确回到进入前的位置，边框拖拽仍只改变被拖方向。
 
 ### 4.3 视频裁剪（Control + 边框拖拽）
 
