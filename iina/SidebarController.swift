@@ -485,6 +485,8 @@ class SidebarController: NSObject {
       // Give the reserved width back to the video and shrink the window by the amount it grew while
       // docked. Both happen together so the video keeps its size instead of jumping.
       self.mainWindow.sidebarVideoInsetConstraint(for: side)?.constant = 0
+      // The window may become narrower than the minimum required by the docked sidebar again.
+      self.mainWindow.updateWindowMinSizeForSidebars()
       if let undocked {
         self.mainWindow.window?.setFrame(undocked, display: true, animate: false)
       }

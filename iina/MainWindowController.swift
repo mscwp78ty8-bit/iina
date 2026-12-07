@@ -950,16 +950,138 @@ class MainWindowController: PlayerWindowController {
     sidebarVideoInsets[side] = width
   }
 
+  /// Total width reserved on the video by docked sidebars.
+  private var dockedSidebarInset: CGFloat {
+    sidebarVideoInsets.values.reduce(0, +)
+  }
+
+  /// Minimum width of the video area while a sidebar is docked.
+  ///
+  /// Below this the video would be reduced to a strip, so the window stops shrinking instead.
+  /// The floating control bar is at least 200 points wide and sits one point inside the video
+  /// area on either side, so the layout refuses to squeeze the video area below 202 points. The
+  /// window minimum has to use the same value: with a smaller one the drag is allowed to go below
+  /// what the layout supports, and the window is widened again as soon as the drag ends.
+  private let minVideoWidthWithSidebar: CGFloat = 202
+
+  /// Minimum window size while a sidebar is docked.
+  ///
+  /// The docked sidebar keeps its width when the window is resized, so the minimum width of the
+  /// window has to grow by that width. Without this the window could be shrunk until it is narrower
+  /// than the sidebar, which would cover the whole video area and leave the sidebar partly outside
+  /// the window.
+  private var dockedWindowMinSize: NSSize {
+    NSSize(width: max(AppData.mainWindowMinSize.width, dockedSidebarInset + minVideoWidthWithSidebar),
+           height: AppData.mainWindowMinSize.height)
+  }
+
+  /// Minimum window size for the current state.
+  ///
+  /// A Control + border drag crops the video by shrinking the window, and a tight crop often needs
+  /// a window smaller than the normal minimum. The minimum is halved while cropping so the drag can
+  /// go that far: `setFrame` is not limited by `minSize`, so this only widens the limit the crop
+  /// drag applies itself. A docked sidebar keeps its width when the window shrinks, so the window
+  /// cannot go below it and the normal minimum stays in place there.
+  private var windowMinSize: NSSize {
+    let base = dockedSidebarInset > 0 ? dockedWindowMinSize : AppData.mainWindowMinSize
+    guard isCroppingVideo, dockedSidebarInset == 0 else { return base }
+    // `minSize` is a frame size, and AppKit adds the height of the titlebar it reserves to it, so
+    // that part is taken off here: the window then stops at half of the normal minimum on screen.
+    return NSSize(width: base.width / 2, height: base.height / 2 - 10)
+  }
+
+  /// Keeps the window's minimum size in sync with the width reserved by docked sidebars.
+  func updateWindowMinSizeForSidebars() {
+    guard let window else { return }
+    window.minSize = windowMinSize
+    let cropping = isCroppingVideo && dockedSidebarInset == 0
+    // While cropping the window may become narrower and shorter than the views it contains, so the
+    // required constraints that keep those views inside the window are relaxed; otherwise Auto
+    // Layout widens the window back to the size the views need as soon as the drag ends.
+    oscFloatingView?.setMinimumWidthRelaxed(cropping)
+    setOverlayConstraintsRelaxed(cropping)
+  }
+
+  /// Required constraints that keep the OSD and the info overlay inside the window.
+  ///
+  /// They are pinned to the titlebar and to the bottom of the window, so together with the fixed
+  /// heights of those views they force a content height that a tight crop has to go below.
+  private var relaxedOverlayConstraints: [NSLayoutConstraint] = []
+
+  /// Relaxes the vertical overlay constraints so the window can become smaller than its overlays
+  /// while cropping, and makes them required again once the crop has ended.
+  private func setOverlayConstraintsRelaxed(_ relaxed: Bool) {
+    guard let cv = window?.contentView else { return }
+    if relaxed {
+      guard relaxedOverlayConstraints.isEmpty else { return }
+      let overlayViews: [NSView?] = [additionalInfoView, osdView, bufferIndicatorView]
+      for c in cv.constraints where c.priority == .required {
+        let vertical = [c.firstAttribute, c.secondAttribute].contains { $0 == .top || $0 == .bottom }
+        guard vertical else { continue }
+        let involved = [c.firstItem as? NSView, c.secondItem as? NSView].contains { item in
+          guard let item else { return false }
+          return overlayViews.contains { $0 === item }
+        }
+        guard involved else { continue }
+        relaxedOverlayConstraints.append(c)
+      }
+      relaxedOverlayConstraints.forEach { $0.priority = .defaultLow }
+    } else {
+      relaxedOverlayConstraints.forEach { $0.priority = .required }
+      relaxedOverlayConstraints.removeAll()
+    }
+  }
+
+  /// Adds the width reserved by docked sidebars to a frame computed from the video size.
+  ///
+  /// The sidebars sit beside the video area, so a frame sized for the video alone would leave the
+  /// video only the window width minus the sidebar and squeeze it. The extra width is added on the
+  /// side the sidebar is docked on, while the video area keeps the size and position the frame gives
+  /// it. The resulting window is wider than the video, so it is shrunk along the video's aspect
+  /// ratio until it fits into the visible frame; otherwise the sidebar would be pushed off screen.
+  private func frameIncludingDockedSidebars(_ rect: NSRect) -> NSRect {
+    let inset = dockedSidebarInset
+    guard inset > 0, rect.width > 0, rect.height > 0 else { return rect }
+    let leading = sidebarVideoInsets[.leading] ?? 0
+    let trailing = sidebarVideoInsets[.trailing] ?? 0
+    let leadingOnLeft = videoView.userInterfaceLayoutDirection != .rightToLeft
+    let leftInset = leadingOnLeft ? leading : trailing
+
+    var frame = rect
+    frame.origin.x -= leftInset
+    frame.size.width += inset
+
+    guard let visibleFrame = (window?.screen ?? NSScreen.main)?.visibleFrame else { return frame }
+    let videoAspect = rect.width / rect.height
+    guard videoAspect > 0, videoAspect.isFinite else { return frame }
+    let maxVideoWidth = min(visibleFrame.width - inset, visibleFrame.height * videoAspect)
+    guard maxVideoWidth > 0 else { return frame }
+    let videoWidth = min(rect.width, maxVideoWidth)
+    frame.size = NSSize(width: videoWidth + inset, height: videoWidth / videoAspect)
+    return frame
+  }
+
   /// A docked sidebar widens the window without changing its height, so the window aspect ratio has
   /// to keep the video's ratio plus the width reserved for the sidebar; otherwise the video area
   /// would also grow vertically.
   ///
-  /// Note that the ratio must stay non-zero: setting `aspectRatio` to zero while IINA keeps
-  /// rebuilding the window frame makes AppKit trap inside
+  /// Note that the ratio must stay non-zero while the video's ratio is kept: setting `aspectRatio`
+  /// to zero while IINA keeps rebuilding the window frame makes AppKit trap inside
   /// `-[NSWindow _adjustNeedsDisplayRegionForNewFrame:]` as soon as the user drags a window corner.
+  /// The unlocked setting is the exception, because there the ratio is meant to be zero.
   func lockWindowAspectRatioForSidebar(dockedFrame frame: NSRect) {
     guard let window, frame.width.isFinite, frame.height.isFinite,
           frame.width > 0, frame.height > 0 else { return }
+    updateWindowMinSizeForSidebars()
+    guard !Preference.unlockWindowAspectRatio else {
+      // With the aspect ratio unlocked the window must keep resizing freely in both directions.
+      // A ratio set here would be enforced by AppKit on the next border drag: it would correct the
+      // frame back to that ratio and move the window origin, which pushed the docked sidebar out
+      // of the screen.
+      window.aspectRatio = .zero
+      window.resizeIncrements = NSSize(width: 1, height: 1)
+      return
+    }
     let videoSize = player.videoSizeForDisplay
     guard videoSize.0 > 0, videoSize.1 > 0 else {
       window.aspectRatio = frame.size
@@ -971,6 +1093,7 @@ class MainWindowController: PlayerWindowController {
 
   /// Restores the video's aspect ratio once every sidebar has been hidden.
   func restoreWindowAspectRatioAfterSidebar() {
+    updateWindowMinSizeForSidebars()
     let videoSize = player.videoSizeForDisplay
     guard videoSize.0 > 0, videoSize.1 > 0 else { return }
     setWindowAspectRatio(NSSize(width: videoSize.0, height: videoSize.1))
@@ -2102,15 +2225,37 @@ class MainWindowController: PlayerWindowController {
       // prepared here, otherwise the video aspect ratio would still resize the opposite border.
       beginCroppingVideo()
     }
+    // `window.minSize` already includes the width a docked sidebar reserves, so the window cannot
+    // be shrunk into the sidebar.
+    let minSize = window.minSize
     if isCroppingVideo {
       // The picture is pinned in place by the crop, so the dragged border has to be able to move
       // independently of the other one. Enforcing the video aspect ratio here would resize the
       // other border as well, so only the minimum window size is kept.
-      return NSSize(width: max(frameSize.width, AppData.mainWindowMinSize.width),
-                    height: max(frameSize.height, AppData.mainWindowMinSize.height))
+      return NSSize(width: max(frameSize.width, minSize.width),
+                    height: max(frameSize.height, minSize.height))
     }
-    if frameSize.height <= AppData.mainWindowMinSize.height || frameSize.width <= AppData.mainWindowMinSize.width {
-      return currentWindowAspectRatio.grow(toSize: AppData.mainWindowMinSize)
+    // Dragging a single border must only resize the window in that direction. AppKit keeps the
+    // window's aspect ratio and would resize the other borders as well, so the other dimension is
+    // kept at its current value. Holding Shift keeps the aspect ratio and resizes proportionally.
+    // The borders are the ones recorded when the drag started: AppKit conforms the requested size
+    // to the aspect ratio first, so the mouse ends up next to a single border on a corner drag.
+    if window.inLiveResize, !NSEvent.modifierFlags.contains(.shift),
+       let edges = liveResizeEdges, edges.rawValue.nonzeroBitCount == 1 {
+      var size = frameSize
+      if edges.contains(.left) || edges.contains(.right) {
+        size.height = window.frame.height
+      } else {
+        size.width = window.frame.width
+      }
+      return NSSize(width: max(size.width, minSize.width),
+                    height: max(size.height, minSize.height))
+    }
+    if frameSize.width < minSize.width || frameSize.height < minSize.height {
+      // Returning a size below the minimum makes AppKit move the window origin to make room for it,
+      // which is what pushed the docked sidebar off screen. Growing the requested size to the
+      // minimum instead stops the window at the border it is dragged from.
+      return currentWindowAspectRatio.grow(toSize: minSize)
     }
     return frameSize
   }
@@ -2124,6 +2269,27 @@ class MainWindowController: PlayerWindowController {
     // update control bar position
     if oscPosition == .floating {
       oscFloatingView.updatePosition()
+    }
+
+    // AppKit derives the new origin from the size it asked for. When the size returned by
+    // `windowWillResize` differs (single direction resize or stopped at the minimum size) the
+    // window was moved, which made the picture jump around. Restoring the origin keeps the borders
+    // that are not dragged in place.
+    if window.inLiveResize, !isCroppingVideo, !cropDragging, let anchor = liveResizeAnchorFrame {
+      var origin = window.frame.origin
+      if liveResizeEdges?.contains(.left) == true, liveResizeEdges?.contains(.right) == false {
+        origin.x = anchor.maxX - window.frame.width
+      } else {
+        origin.x = anchor.minX
+      }
+      if liveResizeEdges?.contains(.bottom) == true, liveResizeEdges?.contains(.top) == false {
+        origin.y = anchor.maxY - window.frame.height
+      } else {
+        origin.y = anchor.minY
+      }
+      if origin != window.frame.origin {
+        window.setFrameOrigin(origin)
+      }
     }
 
     if isCroppingVideo {
@@ -2146,6 +2312,11 @@ class MainWindowController: PlayerWindowController {
   func windowWillStartLiveResize(_ notification: Notification) {
     videoView.videoLayer.inLiveResize = true
     liveText.clearAnalysis()
+    liveResizeAnchorFrame = window?.frame
+    if let window {
+      liveResizeEdges = borderEdges(at: window.convertPoint(fromScreen: NSEvent.mouseLocation),
+                                    margin: 30)
+    }
 
     // Holding Control while dragging a window border crops the picture instead of scaling it.
     // Once a crop exists, a drag without Control keeps working on it, so that pulling the border
@@ -2158,6 +2329,8 @@ class MainWindowController: PlayerWindowController {
 
   // resize framebuffer in videoView after resizing.
   func windowDidEndLiveResize(_ notification: Notification) {
+    liveResizeAnchorFrame = nil
+    liveResizeEdges = nil
     // Must not access mpv while it is asynchronously processing stop and quit commands.
     // See comments in windowWillExitFullScreen for details.
     guard player.info.state.active else { return }
@@ -2172,6 +2345,7 @@ class MainWindowController: PlayerWindowController {
     if isCroppingVideo {
       // The crop is kept after the drag so the picture stays pinned where the user left it. Pulling
       // any border back out later reveals the hidden part of the picture again.
+      unlockAspectRatioForCropping()
       applyCroppingToVideo()
       finishCroppingVideoIfNeeded()
     } else {
@@ -2547,8 +2721,9 @@ class MainWindowController: PlayerWindowController {
       window.aspectRatio = .zero
       window.resizeIncrements = .init(width: 1, height: 1)
     } else {
-      window.aspectRatio = windowAspectRatio(includingSidebarsFor: aspectRatio,
-                                             height: max(window.frame.height, 1))
+      let ratio = windowAspectRatio(includingSidebarsFor: aspectRatio,
+                                    height: max(window.frame.height, 1))
+      window.aspectRatio = ratio
     }
   }
 
@@ -2568,6 +2743,16 @@ class MainWindowController: PlayerWindowController {
   /// Window frame of the previous resize step. The movement of the window's origin tells how the
   /// picture has to be moved to stay in place.
   private var cropPreviousFrame: NSRect?
+  /// Window frame at the start of a live resize. AppKit moves the window origin when the size
+  /// returned by `windowWillResize` differs from the size it asked for, so the origin is restored
+  /// afterwards to keep the borders that are not dragged in place.
+  private var liveResizeAnchorFrame: NSRect?
+  /// Borders the mouse grabbed when the live resize started. AppKit conforms the requested size to
+  /// the window's aspect ratio before asking for it, so the mouse position during the drag cannot
+  /// tell which borders are dragged: on a corner drag it ends up next to a single border. The
+  /// grabbed borders are therefore recorded once, when the drag starts, and used for the whole
+  /// drag.
+  private var liveResizeEdges: CropBorderEdges?
   /// Difference between the window frame and the video container. It does not change while the
   /// window is resized, so the container size can be derived from the window frame.
   private var cropViewInset: NSSize = .zero
@@ -2601,7 +2786,7 @@ class MainWindowController: PlayerWindowController {
   /// - Returns: `true` if the event started a crop drag and must not be handled any further.
   func startControlCropDrag(for event: NSEvent) -> Bool {
     guard loaded, let window, !fsState.isFullscreen, !interactiveMode.isActive,
-          window.styleMask.contains(.resizable), !window.styleMask.contains(.borderless),
+          window.styleMask.contains(.resizable),
           event.modifierFlags.contains(.control),
           event.type == .leftMouseDown || event.type == .rightMouseDown,
           event.clickCount <= 1, let edges = borderEdges(at: event.locationInWindow)
@@ -2613,12 +2798,11 @@ class MainWindowController: PlayerWindowController {
     return true
   }
 
-  /// Borders of the window the given point in window coordinates is on. Only the edges count,
-  /// corners are excluded because they would resize two sides at once.
-  private func borderEdges(at point: NSPoint) -> CropBorderEdges? {
+  /// Borders of the window the given point in window coordinates is close to. A point on a corner
+  /// is close to two borders.
+  private func borderEdges(at point: NSPoint, margin: CGFloat = 8) -> CropBorderEdges? {
     guard let window else { return nil }
     let size = window.frame.size
-    let margin: CGFloat = 8
     var edges: CropBorderEdges = []
     if point.x <= margin { edges.insert(.left) }
     if point.x >= size.width - margin { edges.insert(.right) }
@@ -2633,7 +2817,13 @@ class MainWindowController: PlayerWindowController {
     guard let window else { return }
     let startFrame = window.frame
     let startMouse = NSEvent.mouseLocation
-    let minSize = AppData.mainWindowMinSize
+    // The crop is already active here, so this applies the halved minimum that lets the window
+    // shrink further than the normal minimum while cropping.
+    updateWindowMinSizeForSidebars()
+    // `window.minSize` includes the width a docked sidebar reserves, so the video area cannot be
+    // cropped away until only the sidebar is left.
+    let minSize = window.minSize
+    let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame
     cropDragging = true
     videoView.videoLayer.inLiveResize = true
     liveText.clearAnalysis()
@@ -2659,6 +2849,10 @@ class MainWindowController: PlayerWindowController {
       } else if edges.contains(.top) {
         frame.size.height = max(startFrame.height + dy, minSize.height)
       }
+      if let visibleFrame {
+        // Keep the whole window on screen so a docked sidebar cannot be cropped out of it.
+        frame = frame.constrain(in: visibleFrame)
+      }
       window.setFrame(frame, display: true)
     }
 
@@ -2669,6 +2863,9 @@ class MainWindowController: PlayerWindowController {
       updateWindowParametersForMPV()
     }
     liveText.requestAnalysis()
+    // The aspect ratio is unlocked only after the drag has ended. Changing it while AppKit is
+    // resizing the window makes AppKit trap in `-[NSWindow _adjustNeedsDisplayRegionForNewFrame:]`.
+    unlockAspectRatioForCropping()
     applyCroppingToVideo()
     finishCroppingVideoIfNeeded()
   }
@@ -2702,7 +2899,6 @@ class MainWindowController: PlayerWindowController {
                               player.mpv.getDouble(MPVOption.Video.videoPanY),
                               player.mpv.getFlag(MPVOption.Video.videoRecenter))
     }
-    unlockAspectRatioForCropping()
     applyCroppingToVideo()
   }
 
@@ -2787,6 +2983,51 @@ class MainWindowController: PlayerWindowController {
     }
     cropSavedMPVSettings = nil
     restoreAspectRatioAfterCropping()
+    // The halved minimum was only in effect while cropping, so it goes back to the normal one now.
+    updateWindowMinSizeForSidebars()
+  }
+
+  /// A crop is made for one video only, so a file loaded later into the same window must start
+  /// without it. Otherwise the new picture keeps the scale, alignment and pan the crop set for the
+  /// previous video and is shown zoomed and shifted.
+  ///
+  /// The crop state can also outlive a session: mpv stores the properties it changes (scale,
+  /// alignment, pan) in the watch later file, so reopening a video that was cropped once would
+  /// restore those values before this file finishes loading. That is why the mpv properties are
+  /// checked against their defaults instead of relying on the crop flags of this session, and reset
+  /// whenever they differ. Once reset, mpv writes only non-default values back to the watch later
+  /// file, so a poisoned file heals itself after being opened once.
+  func resetCropForNewFile() {
+    cropLockedWidth = nil
+    cropOffsetLeft = 0
+    cropOffsetBottom = 0
+    cropZoomFactor = 1
+    cropPreviousFrame = nil
+    cropViewInset = .zero
+    cropSavedMPVSettings = nil
+    cropUnlockedAspectRatio = false
+    // Dropping the crop restores the normal minimum, which the halved one replaced while cropping.
+    updateWindowMinSizeForSidebars()
+    guard player.info.state.active else { return }
+    let scaleX = player.mpv.getDouble(MPVOption.Video.videoScaleX)
+    let scaleY = player.mpv.getDouble(MPVOption.Video.videoScaleY)
+    let alignX = player.mpv.getDouble(MPVOption.Video.videoAlignX)
+    let alignY = player.mpv.getDouble(MPVOption.Video.videoAlignY)
+    let panX = player.mpv.getDouble(MPVOption.Video.videoPanX)
+    let panY = player.mpv.getDouble(MPVOption.Video.videoPanY)
+    let isUncropped = abs(scaleX - 1) < 0.0001 && abs(scaleY - 1) < 0.0001
+      && abs(alignX) < 0.0001 && abs(alignY) < 0.0001
+      && abs(panX) < 0.0001 && abs(panY) < 0.0001
+    guard !isUncropped else { return }
+    log("Resetting the video transform left by an earlier crop")
+    player.mpv.setDouble(MPVOption.Video.videoScaleX, 1, level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoScaleY, 1, level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoAlignX, 0, level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoAlignY, 0, level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoPanX, 0, level: .verbose)
+    player.mpv.setDouble(MPVOption.Video.videoPanY, 0, level: .verbose)
+    player.mpv.setFlag(MPVOption.Video.videoRecenter, false, level: .verbose)
+    videoView.videoLayer.update(force: true)
   }
 
   /// Removes the crop once the window is large enough to show the whole picture again, so that the
@@ -2861,6 +3102,9 @@ class MainWindowController: PlayerWindowController {
     log("Unlocking window aspect ratio for cropping")
     cropUnlockedAspectRatio = true
     window.aspectRatio = .zero
+    // A zero ratio has to be paired with unit resize increments: AppKit traps in
+    // `-[NSWindow _adjustNeedsDisplayRegionForNewFrame:]` on the next border drag otherwise.
+    window.resizeIncrements = NSSize(width: 1, height: 1)
   }
 
   private func restoreAspectRatioAfterCropping() {
@@ -2983,6 +3227,10 @@ class MainWindowController: PlayerWindowController {
   func handleVideoSizeChange(keepWindowSize: Bool) {
     guard loaded, let window else { return }
 
+    // The watch later file is applied while the file loads, so any transform a previous crop left
+    // behind is already in effect here. Drop it before the window is sized for the new video.
+    resetCropForNewFile()
+
     // When starting to play the file try and find the screen the window was previously on.
     let screen = player.info.justStartedFile ? determineScreenToUse(window) : window.selectDefaultScreen()
     let screenRect = screen.visibleFrame
@@ -3010,6 +3258,9 @@ class MainWindowController: PlayerWindowController {
     clearCroppingVideo()
 
     var rect: NSRect
+    // Frames derived from the video size have to be widened by the width a docked sidebar
+    // reserves, otherwise the video only gets the remaining width of the window.
+    var sizedFromVideoSize = false
     let needResizeWindow: Bool
 
     // Switching between entries of the playlist is not the same as opening a new file: the window
@@ -3087,19 +3338,24 @@ class MainWindowController: PlayerWindowController {
       if (shouldApplyInitialWindowSize || player.info.justStartedFile),
          let wfg = windowFrameFromGeometry(newSize: videoSize, screen: screen) {
         rect = wfg
+        sizedFromVideoSize = true
         log("Adjusted window frame based on geometry option: \(rect)")
       } else if shouldApplyInitialWindowSize {
         rect = videoSize.centeredRect(in: screenRect)
+        sizedFromVideoSize = true
         log("Centered window in screen: \(rect)")
       } else if player.info.justStartedFile, resizePreference == .fitScreen {
         rect = screenRect.centeredResize(to: videoSize)
+        sizedFromVideoSize = true
         log("Centered window in screen and resized: \(rect)")
       } else {
         rect = frame.centeredResize(to: videoSize)
+        sizedFromVideoSize = true
         log("Resized window preserving centering: \(rect)")
       }
     } else if shouldApplyInitialWindowSize {
       rect = originalVideoSize.centeredRect(in: screenRect)
+      sizedFromVideoSize = true
       log("Centered original sized window in screen: \(rect)")
     } else if isSwitchingPlaylistEntry {
       // Switching entries in the playlist must not change the window size.
@@ -3115,6 +3371,10 @@ class MainWindowController: PlayerWindowController {
     lastSizedFileURL = player.info.currentURL
     lastSizedVideoSize = originalVideoSize
 
+    if sizedFromVideoSize {
+      rect = frameIncludingDockedSidebars(rect)
+    }
+
     let rectBefore = rect
     rect = rect.constrain(in: screenRect)
     if rectBefore != rect {
@@ -3126,6 +3386,15 @@ class MainWindowController: PlayerWindowController {
       if oscPosition == .bottom {
         rect.size.height += oscBottomView.frame.height
       }
+    }
+
+    if sizedFromVideoSize, dockedSidebarInset > 0, !Preference.unlockWindowAspectRatio,
+       rect.height > 0, rect.width.isFinite {
+      // The frame is wider than the video by the width of the docked sidebar, so the window aspect
+      // ratio has to be locked for the new height. A ratio locked at the previous height would make
+      // the first border drag snap the window back to its old size.
+      window.aspectRatio = windowAspectRatio(includingSidebarsFor: originalVideoSize,
+                                             height: rect.height)
     }
 
     if Preference.unlockWindowAspectRatio && !player.info.justOpenedFile {
@@ -3172,7 +3441,10 @@ class MainWindowController: PlayerWindowController {
   func updateWindowParametersForMPV(withFrame frame: NSRect? = nil) {
     guard let window else { return }
     if let videoWidth = player.info.videoWidth {
-      let windowScale = Double((frame ?? window.frame).width) / Double(videoWidth)
+      // A docked sidebar is part of the window but not of the video area so it must not count
+      // towards the scale the video is displayed at.
+      let videoAreaWidth = (frame ?? window.frame).width - dockedSidebarInset
+      let windowScale = Double(videoAreaWidth) / Double(videoWidth)
       player.info.cachedWindowScale = windowScale
       player.mpv.setDouble(MPVOption.Window.windowScale, windowScale, level: .verbose)
     }
@@ -3194,6 +3466,9 @@ class MainWindowController: PlayerWindowController {
     let scalef = CGFloat(scale)
     finalSize.width *= scalef
     finalSize.height *= scalef
+    // A docked sidebar is not part of the video area, so it has to be added on top of the size
+    // the video is displayed at.
+    finalSize.width += dockedSidebarInset
     // set size
     if finalSize.width > screenFrame.size.width || finalSize.height > screenFrame.size.height {
       // if final size is bigger than screen

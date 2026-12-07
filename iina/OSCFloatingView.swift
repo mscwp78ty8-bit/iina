@@ -22,6 +22,13 @@ class OSCFloatingView: TranslucentView {
   private var xConstraint: NSLayoutConstraint!
   private var yConstraint: NSLayoutConstraint!
 
+  /// The width the control bar will not go below so its buttons keep their layout.
+  ///
+  /// It is required during normal playback. While a Control + border drag crops the video the
+  /// window is allowed to become narrower than the control bar, and a required constraint would
+  /// make Auto Layout widen the window again, so the priority is dropped for the drag.
+  private var minWidthConstraint: NSLayoutConstraint!
+
   var mousePosRelatedToView: CGPoint?
 
   var isDragging: Bool = false
@@ -54,7 +61,8 @@ class OSCFloatingView: TranslucentView {
 
     setContent(container)
 
-    widthAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
+    minWidthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: 200)
+    minWidthConstraint.isActive = true
 
     setStyle(.transparent, force: true)
 
@@ -75,6 +83,17 @@ class OSCFloatingView: TranslucentView {
     yConstraint = videoView.bottomAnchor.constraint(equalTo: bottomAnchor)
     yConstraint.priority = .defaultHigh
     yConstraint.isActive = true
+  }
+
+  /// Controls how tightly the control bar may squeeze the window.
+  ///
+  /// While cropping, the control bar is allowed to become wider than the video area, so the
+  /// required minimum width is relaxed. Otherwise Auto Layout would refuse the small window the
+  /// crop drag asks for and widen it back to the control bar's minimum width.
+  func setMinimumWidthRelaxed(_ relaxed: Bool) {
+    let priority: NSLayoutConstraint.Priority = relaxed ? .defaultLow : .required
+    guard minWidthConstraint.priority != priority else { return }
+    minWidthConstraint.priority = priority
   }
 
   func initPosition() {

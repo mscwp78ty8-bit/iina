@@ -2195,6 +2195,10 @@ class PlayerCore: NSObject {
 
     info.state = .loaded
 
+    // A crop is made for one video only. Loading another file into the same window must not carry
+    // the previous crop over, otherwise the new picture is scaled and shifted as the old one was.
+    mainWindow.resetCropForNewFile()
+
     // Must force drawing to cover the case where this player was previously used to play a video
     // and is now playing an audio file without an album cover and without using music mode.
     // See issue #5403.
