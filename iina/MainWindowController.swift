@@ -2312,6 +2312,11 @@ class MainWindowController: PlayerWindowController {
   func windowWillStartLiveResize(_ notification: Notification) {
     videoView.videoLayer.inLiveResize = true
     liveText.clearAnalysis()
+    // AppKit reports a live resize for the animated `setFrame` calls it runs during the full screen
+    // transitions as well, even though no mouse button is held then. Only a real border drag may be
+    // tracked: recording the animation would keep restoring the window origin to the frame the
+    // animation started from, which left the window in the wrong place when the animation ended.
+    guard NSEvent.pressedMouseButtons != 0 else { return }
     liveResizeAnchorFrame = window?.frame
     if let window {
       liveResizeEdges = borderEdges(at: window.convertPoint(fromScreen: NSEvent.mouseLocation),
