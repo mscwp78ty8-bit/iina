@@ -32,6 +32,7 @@ Temporary Items
 
 ## Build generated
 build/
+build-release/
 DerivedData/
 
 ## Xcode generated
