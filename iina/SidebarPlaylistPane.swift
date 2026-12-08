@@ -54,12 +54,17 @@ class SidebarPlaylistPane: NSView, SidebarPane {
 
   var selectedRows: IndexSet?
 
-  /// A request to scroll the playing entry into view that could not be carried out because the
-  /// pane had no size at the time, for example while the playlist sidebar is closed. It is retried
-  /// from `layout()` once the pane has been laid out.
+  /// A request to scroll the playing entry into view that could not be carried out yet, because the
+  /// pane had no size at the time (the playlist sidebar is closed) or because the table had not laid
+  /// out the rows produced by the last reload. It is retried from `layout()`, from
+  /// `performScrollToPlayingEntry(force:)` and when the sidebar finishes showing, and only cleared
+  /// once the scroll has actually been performed.
   private var pendingScrollToPlayingEntry = false
   /// Whether the pending request must center the playing entry even if it is already visible.
   private var pendingScrollToPlayingEntryIsForced = false
+  /// Observer of `.iinaSidebarStatusChanged`, used to retry a pending scroll once the playlist
+  /// sidebar has finished sliding in.
+  private var sidebarStatusObserver: NSObjectProtocol?
 
   init(player: PlayerCore) {
     self.player = player
@@ -188,8 +193,23 @@ class SidebarPlaylistPane: NSView, SidebarPane {
       updateLoopBtnStatus()
     }
 
+    // The pane keeps its size while the sidebar is off-screen, so a layout pass is not guaranteed
+    // to happen when the list becomes visible. Make sure the playing entry is in view once the
+    // sidebar is shown.
+    sidebarStatusObserver = NotificationCenter.default.addObserver(
+      forName: .iinaSidebarStatusChanged, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.scrollToPlayingEntryWhenSidebarShown()
+    }
+
     updateTable()
     scrollPlayingEntryToCenterIfNeeded()
+  }
+
+  deinit {
+    if let sidebarStatusObserver {
+      NotificationCenter.default.removeObserver(sidebarStatusObserver)
+    }
   }
 
   private func update() {
@@ -206,11 +226,7 @@ class SidebarPlaylistPane: NSView, SidebarPane {
 
   override func layout() {
     super.layout()
-    guard pendingScrollToPlayingEntry, scrollView.contentView.bounds.height > 0 else { return }
-    let force = pendingScrollToPlayingEntryIsForced
-    pendingScrollToPlayingEntry = false
-    pendingScrollToPlayingEntryIsForced = false
-    scrollPlayingEntryToCenter(force: force)
+    retryPendingScrollToPlayingEntry()
   }
 
   /// Scrolls the playing entry into the visible list.
@@ -228,23 +244,74 @@ class SidebarPlaylistPane: NSView, SidebarPane {
   }
 
   private func scrollPlayingEntryToCenter(force: Bool) {
-    // The pane has no size while the playlist sidebar is closed, so the request is remembered and
-    // retried from `layout()` once the pane is laid out.
-    guard scrollView.contentView.bounds.height > 0 else {
-      pendingScrollToPlayingEntry = true
-      pendingScrollToPlayingEntryIsForced = pendingScrollToPlayingEntryIsForced || force
+    // The pane has no size while the playlist sidebar is closed, and the table has no rows before
+    // the playlist has been loaded, so the request is remembered and retried later instead of
+    // being dropped.
+    guard scrollView.contentView.bounds.height > 0, tableView.numberOfRows > 0 else {
+      deferScrollToPlayingEntry(force: force)
       return
     }
 
     // Wait until the table has laid out the rows produced by the reload above.
     DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      let row = self.player.info.$playlist.withLock { playlist in
-        playlist.firstIndex(where: { $0.isPlaying })
+      self?.performScrollToPlayingEntry(force: force)
+    }
+  }
+
+  private func performScrollToPlayingEntry(force: Bool) {
+    // Right after a reload the table still reports the geometry of the previous rows, which makes
+    // the scroll land on the wrong entry or not move at all, so lay it out eagerly before
+    // measuring.
+    layoutSubtreeIfNeeded()
+
+    guard let row = playingEntryRow, row < tableView.numberOfRows else {
+      // The playlist has not resolved which entry is playing yet; try again when it does, unless
+      // there are no entries to scroll to in the first place.
+      if tableView.numberOfRows > 0 {
+        deferScrollToPlayingEntry(force: force)
       }
-      guard let row, row < self.tableView.numberOfRows else { return }
-      guard force || !self.isRowVisible(row) else { return }
-      self.scrollToCenter(row: row)
+      return
+    }
+    guard force || !isRowVisible(row) else { return }
+    guard scrollToCenter(row: row) else {
+      // The row geometry is not valid yet; try again on the next layout pass.
+      deferScrollToPlayingEntry(force: force)
+      return
+    }
+  }
+
+  private func deferScrollToPlayingEntry(force: Bool) {
+    pendingScrollToPlayingEntry = true
+    pendingScrollToPlayingEntryIsForced = pendingScrollToPlayingEntryIsForced || force
+  }
+
+  /// Brings the playing entry into view after the sidebar is shown, so opening the playlist while
+  /// a later entry is playing does not leave that entry outside the visible list.
+  private func scrollToPlayingEntryWhenSidebarShown() {
+    guard window != nil, !isHiddenOrHasHiddenAncestor else { return }
+    if pendingScrollToPlayingEntry {
+      retryPendingScrollToPlayingEntry()
+    } else {
+      scrollPlayingEntryToCenter(force: false)
+    }
+  }
+
+  private func retryPendingScrollToPlayingEntry() {
+    guard pendingScrollToPlayingEntry else { return }
+    let force = pendingScrollToPlayingEntryIsForced
+    pendingScrollToPlayingEntry = false
+    pendingScrollToPlayingEntryIsForced = false
+    scrollPlayingEntryToCenter(force: force)
+  }
+
+  /// The index of the entry that is currently playing, if any.
+  private var playingEntryRow: Int? {
+    // `playlist/N/playing` can still point at the previous entry right after a switch, so the
+    // authoritative `playlist-pos` is used as a fallback.
+    let currentPosition = player.mpv.getInt(MPVProperty.playlistPos)
+    return player.info.$playlist.withLock { playlist in
+      playlist.firstIndex(where: { $0.isPlaying })
+        ?? (playlist.indices.contains(currentPosition) ? currentPosition : nil)
     }
   }
 
@@ -255,16 +322,26 @@ class SidebarPlaylistPane: NSView, SidebarPane {
     return visibleRect.intersects(tableView.rect(ofRow: row))
   }
 
-  private func scrollToCenter(row: Int) {
+  /// Scrolls the list so that the given row is centered, returning `false` if the table has not
+  /// laid out its rows yet and the geometry is unusable.
+  @discardableResult
+  private func scrollToCenter(row: Int) -> Bool {
     let clipView = scrollView.contentView
     let clipHeight = clipView.bounds.height
-    guard clipHeight > 0, tableView.numberOfRows > 0, row < tableView.numberOfRows else { return }
+    guard clipHeight > 0, row >= 0, row < tableView.numberOfRows else { return false }
 
     let rowRect = tableView.rect(ofRow: row)
-    let maximumY = max(0, tableView.bounds.height - clipHeight)
+    // `bounds.height` can still hold the height from before the last reload, so the last row's
+    // frame is preferred as the content height.
+    let lastRowMaxY = tableView.rect(ofRow: tableView.numberOfRows - 1).maxY
+    let contentHeight = lastRowMaxY > 0 ? lastRowMaxY : tableView.bounds.height
+    guard rowRect.height > 0, contentHeight > 0 else { return false }
+
+    let maximumY = max(0, contentHeight - clipHeight)
     let targetY = min(max(rowRect.midY - clipHeight / 2, 0), maximumY)
     clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
     scrollView.reflectScrolledClipView(clipView)
+    return true
   }
 
   func updateLoopBtnStatus() {
